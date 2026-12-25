@@ -1,0 +1,354 @@
+package com.siam.dmiatrl2.core.rules
+
+import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
+import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
+import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
+import kotlinx.serialization.json.Json
+import java.util.UUID
+import kotlin.math.abs
+
+/** Canonical JSON codec shared by Method 1 (JSON Editor) and SQLite persistence. */
+object RuleJsonCodec {
+    val json: Json = Json {
+        prettyPrint = true
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    fun encode(rule: ResearchRule): String = json.encodeToString(ResearchRule.serializer(), rule)
+
+    fun decode(raw: String): Result<ResearchRule> = runCatching {
+        json.decodeFromString(ResearchRule.serializer(), raw)
+    }
+}
+
+data class RuleValidationResult(
+    val isValid: Boolean,
+    val errors: List<String> = emptyList(),
+    val warnings: List<String> = emptyList()
+)
+
+object RuleValidator {
+    fun validate(rule: ResearchRule): RuleValidationResult {
+        val errors = ArrayList<String>()
+        val warnings = ArrayList<String>()
+
+        if (rule.name.isBlank()) errors.add("Rule name must not be blank.")
+        if (rule.cooldownScans < 0) errors.add("cooldownScans must be >= 0.")
+        if (rule.trackOutcomeMinutes <= 0) errors.add("trackOutcomeMinutes must be > 0.")
+
+        val enabledConditions = rule.groups.flatMap { it.conditions }.filter { it.enabled }
+        if (enabledConditions.isEmpty()) {
+            errors.add("At least one enabled condition is required.")
+        }
+
+        for (grp in rule.groups) {
+            for (c in grp.conditions) {
+                val spec = TelemetryFieldCatalog.find(c.fieldId)
+                if (spec == null) {
+                    errors.add("Unsupported or non-catalog field '${c.fieldId}'.")
+                    continue
+                }
+                if (spec.type != c.fieldType) {
+                    errors.add("Field '${c.fieldId}' expects type ${spec.type}, got ${c.fieldType}.")
+                }
+                when (c.fieldType) {
+                    FieldValueType.NUMBER -> when (c.op) {
+                        ConditionOp.BETWEEN -> {
+                            val minV = c.minValue
+                            val maxV = c.maxValue
+                            if (minV == null || !minV.isFinite() || maxV == null || !maxV.isFinite()) {
+                                errors.add("BETWEEN on '${c.fieldId}' requires finite minValue and maxValue.")
+                            } else if (minV > maxV) {
+                                errors.add("BETWEEN on '${c.fieldId}' has minValue > maxValue.")
+                            }
+                        }
+                        ConditionOp.GT, ConditionOp.GTE, ConditionOp.LT, ConditionOp.LTE,
+                        ConditionOp.EQ, ConditionOp.NEQ, ConditionOp.APPROX_EQ,
+                        ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE -> {
+                            val v = c.numericValue
+                            if (v == null || !v.isFinite()) {
+                                errors.add("Condition '${c.fieldId}' (${c.op}) requires a finite numericValue.")
+                            }
+                        }
+                    }
+                    FieldValueType.ENUM -> {
+                        if (c.op != ConditionOp.EQ && c.op != ConditionOp.NEQ) {
+                            errors.add("Enum field '${c.fieldId}' only supports EQ / NEQ.")
+                        }
+                        if (c.enumValue.isNullOrBlank()) {
+                            errors.add("Enum condition '${c.fieldId}' requires a non-blank enumValue.")
+                        }
+                    }
+                    FieldValueType.BOOLEAN -> {
+                        if (c.op != ConditionOp.EQ && c.op != ConditionOp.NEQ) {
+                            errors.add("Boolean field '${c.fieldId}' only supports EQ / NEQ.")
+                        }
+                        if (c.booleanValue == null) {
+                            errors.add("Boolean condition '${c.fieldId}' requires a booleanValue.")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (enabledConditions.size > 40) {
+            warnings.add("Large condition count (${enabledConditions.size}); consider pruning weak filters.")
+        }
+
+        return RuleValidationResult(errors.isEmpty(), errors, warnings)
+    }
+}
+
+/**
+ * Method 3 (Telemetry-Based Creation) helper.
+ * Auto-loads every available rule-compatible measurement grouped by [TelemetryCategory]
+ * and ALWAYS outputs a **disabled** canonical [ResearchRule] (`enabled = false`).
+ */
+object TelemetryToRuleBuilder {
+
+    fun buildDraftFromSnapshot(
+        snapshot: TelemetrySnapshot,
+        direction: RuleDirection = RuleDirection.NEUTRAL,
+        name: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): ResearchRule {
+        val tf = ChartTimeframe.entries.firstOrNull { it.apiValue.equals(snapshot.timeframe, ignoreCase = true) }
+        return buildDraft(
+            symbol = snapshot.symbol,
+            timeframe = tf,
+            provenance = snapshot.provenance,
+            sourceObservationId = snapshot.observationId,
+            relativeStepLabel = null,
+            referenceTimestampMs = snapshot.barCloseTimeMs.takeIf { it > 0L } ?: snapshot.capturedAtMs,
+            numericValues = snapshot.numericValues,
+            enumValues = snapshot.enumValues,
+            booleanValues = snapshot.booleanValues,
+            direction = direction,
+            name = name ?: "${snapshot.symbol} ${snapshot.timeframe} Draft",
+            nowMs = nowMs
+        )
+    }
+
+    fun buildDraftFromTrajectoryPoint(
+        point: TrajectoryPoint,
+        symbol: String,
+        timeframe: ChartTimeframe,
+        eventId: String,
+        direction: RuleDirection = RuleDirection.NEUTRAL,
+        name: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): ResearchRule {
+        val stepLabel = when {
+            point.stepOffset == 0 -> "t0"
+            point.stepOffset > 0 -> "t+${point.stepOffset}"
+            else -> "t${point.stepOffset}"
+        }
+        return buildDraft(
+            symbol = symbol,
+            timeframe = timeframe,
+            provenance = point.provenance,
+            sourceObservationId = eventId,
+            relativeStepLabel = stepLabel,
+            referenceTimestampMs = point.timestampMs,
+            numericValues = point.numericValues,
+            enumValues = point.enumValues,
+            booleanValues = point.booleanValues,
+            direction = direction,
+            name = name ?: "$symbol ${timeframe.label} ($stepLabel) Draft",
+            nowMs = nowMs
+        )
+    }
+
+    fun buildDraft(
+        symbol: String,
+        timeframe: ChartTimeframe?,
+        provenance: ObservationProvenance,
+        sourceObservationId: String?,
+        relativeStepLabel: String?,
+        referenceTimestampMs: Long?,
+        numericValues: Map<String, Double>,
+        enumValues: Map<String, String>,
+        booleanValues: Map<String, Boolean>,
+        direction: RuleDirection,
+        name: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): ResearchRule {
+        val groupedConditions = LinkedHashMap<TelemetryCategory, MutableList<RuleCondition>>()
+
+        for (spec in TelemetryFieldCatalog.ALL) {
+            val condition = when (spec.type) {
+                FieldValueType.NUMBER -> {
+                    val v = numericValues[spec.id]
+                    if (v != null && v.isFinite()) {
+                        RuleCondition(
+                            id = "c-${spec.id.lowercase()}",
+                            fieldId = spec.id,
+                            fieldType = FieldValueType.NUMBER,
+                            op = ConditionOp.APPROX_EQ,
+                            enabled = true,
+                            numericValue = v
+                        )
+                    } else null
+                }
+                FieldValueType.ENUM -> {
+                    val v = enumValues[spec.id]?.takeIf { it.isNotBlank() }
+                    if (v != null) {
+                        RuleCondition(
+                            id = "c-${spec.id.lowercase()}",
+                            fieldId = spec.id,
+                            fieldType = FieldValueType.ENUM,
+                            op = ConditionOp.EQ,
+                            enabled = true,
+                            enumValue = v
+                        )
+                    } else null
+                }
+                FieldValueType.BOOLEAN -> {
+                    val v = booleanValues[spec.id]
+                    if (v != null) {
+                        RuleCondition(
+                            id = "c-${spec.id.lowercase()}",
+                            fieldId = spec.id,
+                            fieldType = FieldValueType.BOOLEAN,
+                            op = ConditionOp.EQ,
+                            enabled = true,
+                            booleanValue = v
+                        )
+                    } else null
+                }
+            }
+            if (condition != null) {
+                groupedConditions.getOrPut(spec.category) { ArrayList() }.add(condition)
+            }
+        }
+
+        val groups = groupedConditions.entries.map { (cat, conds) ->
+            RuleConditionGroup(
+                id = "grp-${cat.name.lowercase()}",
+                logic = RuleLogicOp.AND,
+                conditions = conds
+            )
+        }
+
+        return ResearchRule(
+            id = "rule-${UUID.randomUUID().toString().take(8)}",
+            name = name,
+            revision = 1,
+            enabled = false, // INVARIANT: Method 3 ALWAYS saves DISABLED by default
+            direction = direction,
+            authoringPath = AuthoringPath.TELEMETRY_SELECTION,
+            symbolScope = symbol.takeIf { it.isNotBlank() },
+            timeframeScope = timeframe,
+            rootLogic = RuleLogicOp.AND,
+            groups = groups,
+            provenance = RuleProvenance(
+                source = provenance,
+                sourceObservationId = sourceObservationId,
+                relativeStepLabel = relativeStepLabel,
+                referenceTimestampMs = referenceTimestampMs,
+                symbol = symbol.takeIf { it.isNotBlank() },
+                timeframe = timeframe
+            ),
+            createdAtMs = nowMs,
+            updatedAtMs = nowMs
+        )
+    }
+}
+
+/** Deterministic evaluator over a single [TelemetrySnapshot] with honest missing-field semantics. */
+object ResearchRuleEvaluator {
+
+    data class EvaluationResult(
+        val matched: Boolean,
+        val evaluatedConditions: Int,
+        val matchedConditions: Int,
+        val missingFields: List<String>
+    )
+
+    fun evaluate(rule: ResearchRule, snapshot: TelemetrySnapshot, approxTolerancePct: Double = 0.05): EvaluationResult {
+        if (!rule.enabled) return EvaluationResult(false, 0, 0, emptyList())
+        if (rule.symbolScope != null && !snapshot.symbol.equals(rule.symbolScope, ignoreCase = true)) {
+            return EvaluationResult(false, 0, 0, emptyList())
+        }
+        if (rule.timeframeScope != null && !snapshot.timeframe.equals(rule.timeframeScope.apiValue, ignoreCase = true)) {
+            return EvaluationResult(false, 0, 0, emptyList())
+        }
+
+        val missing = ArrayList<String>()
+        var evalCount = 0
+        var matchCount = 0
+        val groupResults = ArrayList<Boolean>()
+
+        for (grp in rule.groups) {
+            val active = grp.conditions.filter { it.enabled }
+            if (active.isEmpty()) continue
+            val results = active.map { c ->
+                evalCount++
+                val r = evalCondition(c, snapshot, approxTolerancePct)
+                if (r == null) {
+                    missing.add(c.fieldId)
+                    false
+                } else {
+                    if (r) matchCount++
+                    r
+                }
+            }
+            groupResults.add(
+                if (grp.logic == RuleLogicOp.AND) results.all { it } else results.any { it }
+            )
+        }
+
+        val matched = if (groupResults.isEmpty()) false
+        else if (rule.rootLogic == RuleLogicOp.AND) groupResults.all { it }
+        else groupResults.any { it }
+
+        return EvaluationResult(matched, evalCount, matchCount, missing.distinct())
+    }
+
+    private fun evalCondition(c: RuleCondition, s: TelemetrySnapshot, tolPct: Double): Boolean? {
+        return when (c.fieldType) {
+            FieldValueType.NUMBER -> {
+                val actual = s.numericValues[c.fieldId] ?: return null
+                if (!actual.isFinite()) return null
+                when (c.op) {
+                    ConditionOp.GT -> c.numericValue?.let { actual > it }
+                    ConditionOp.GTE, ConditionOp.DELTA_GTE -> c.numericValue?.let { actual >= it }
+                    ConditionOp.LT -> c.numericValue?.let { actual < it }
+                    ConditionOp.LTE, ConditionOp.DELTA_LTE -> c.numericValue?.let { actual <= it }
+                    ConditionOp.EQ -> c.numericValue?.let { abs(actual - it) <= 1e-9 }
+                    ConditionOp.NEQ -> c.numericValue?.let { abs(actual - it) > 1e-9 }
+                    ConditionOp.BETWEEN -> {
+                        val lo = c.minValue ?: return null
+                        val hi = c.maxValue ?: return null
+                        actual in lo..hi
+                    }
+                    ConditionOp.APPROX_EQ -> {
+                        val target = c.numericValue ?: return null
+                        val tol = maxOf(abs(target) * tolPct, 1e-6)
+                        abs(actual - target) <= tol
+                    }
+                }
+            }
+            FieldValueType.ENUM -> {
+                val actual = s.enumValues[c.fieldId] ?: return null
+                val target = c.enumValue ?: return null
+                when (c.op) {
+                    ConditionOp.EQ -> actual.equals(target, ignoreCase = true)
+                    ConditionOp.NEQ -> !actual.equals(target, ignoreCase = true)
+                    else -> null
+                }
+            }
+            FieldValueType.BOOLEAN -> {
+                val actual = s.booleanValues[c.fieldId] ?: return null
+                val target = c.booleanValue ?: return null
+                when (c.op) {
+                    ConditionOp.EQ -> actual == target
+                    ConditionOp.NEQ -> actual != target
+                    else -> null
+                }
+            }
+        }
+    }
+}

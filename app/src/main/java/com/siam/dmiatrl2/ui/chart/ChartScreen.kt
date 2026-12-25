@@ -57,6 +57,7 @@ import com.siam.dmiatrl2.core.chart.ChartSelection
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
+import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -77,7 +78,10 @@ private val WarnAmber = Color(0xFFF59E0B)
  * Fully usable independently of Rule Studio (Part 2).
  */
 @Composable
-fun ChartScreen(viewModel: ChartViewModel) {
+fun ChartScreen(
+    viewModel: ChartViewModel,
+    onOpenRuleStudio: (seedSnapshot: TelemetrySnapshot?, seedSymbol: String?, seedTf: ChartTimeframe?) -> Unit = { _, _, _ -> }
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var showSymbolDialog by remember { mutableStateOf(false) }
 
@@ -86,6 +90,9 @@ fun ChartScreen(viewModel: ChartViewModel) {
     val readoutCandle = readoutIdx?.let { candles.getOrNull(it) }
     val utcFmt = remember {
         SimpleDateFormat("yyyy-MM-dd HH:mm 'UTC'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+    }
+    val utcCompactFmt = remember {
+        SimpleDateFormat("MM-dd HH:mm'Z'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
     }
 
     Column(
@@ -129,6 +136,22 @@ fun ChartScreen(viewModel: ChartViewModel) {
                 )
             }
             Spacer(modifier = Modifier.weight(1f))
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = AccentCyan.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f)),
+                modifier = Modifier.clickable {
+                    onOpenRuleStudio(state.lastCapturedSnapshot, state.symbol, state.timeframe)
+                }
+            ) {
+                Text(
+                    text = "Studio",
+                    color = AccentCyan,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
             val healthColor = when (state.ipcHealth.state) {
                 ProviderHealthState.CONNECTED -> BullGreen
                 ProviderHealthState.STALE -> WarnAmber
@@ -178,29 +201,29 @@ fun ChartScreen(viewModel: ChartViewModel) {
             CompactPill("RIT", state.ritEnabled, AccentCyan) { viewModel.toggleRit() }
         }
 
-        // 3. OHLCV Crosshair Readout Strip
+        // 3. OHLCV Crosshair Readout Strip (compact UTC stamp fits cleanly at phone width)
         if (readoutCandle != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(BgDark)
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 10.dp, vertical = 3.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val p = state.activeMeta.pricePrecision
-                Text("O ${formatPriceShort(readoutCandle.open, p)}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                Text("H ${formatPriceShort(readoutCandle.high, p)}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                Text("L ${formatPriceShort(readoutCandle.low, p)}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                Text("C ${formatPriceShort(readoutCandle.close, p)}", color = if (readoutCandle.close >= readoutCandle.open) BullGreen else BearRed, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text("O ${formatPriceShort(readoutCandle.open, p)}", color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                Text("H ${formatPriceShort(readoutCandle.high, p)}", color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                Text("L ${formatPriceShort(readoutCandle.low, p)}", color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                Text("C ${formatPriceShort(readoutCandle.close, p)}", color = if (readoutCandle.close >= readoutCandle.open) BullGreen else BearRed, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
                 Text(
-                    text = if (readoutCandle.isClosed) "CLOSED" else "FORMING",
+                    text = if (readoutCandle.isClosed) "CLSD" else "OPEN",
                     color = if (readoutCandle.isClosed) TextSec else AccentCyan,
-                    fontSize = 10.sp,
+                    fontSize = 9.sp,
                     fontWeight = FontWeight.Bold
                 )
-                Text(utcFmt.format(Date(readoutCandle.openTimeMs)), color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text(utcCompactFmt.format(Date(readoutCandle.openTimeMs)), color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
             }
         }
 
@@ -310,7 +333,17 @@ fun ChartScreen(viewModel: ChartViewModel) {
                                 Text("Capture Now", fontSize = 11.sp, color = BullGreen)
                             }
                         }
-                        OutlinedButton(onClick = { viewModel.openCreateRuleHandoff() }) {
+                        OutlinedButton(onClick = {
+                            val seed = state.matchedSnapshotRow
+                                ?.takeIf {
+                                    sel is ChartSelection.CandleSelection && it.matchesChartCandle(
+                                        sel.symbol, sel.timeframe.apiValue, sel.openTimeMs, sel.closeTimeMs, sel.isClosed
+                                    )
+                                }
+                                ?.toTelemetrySnapshot(headerFingerprint = state.ipcHealthDto?.mlHarvestHeaderFingerprint)
+                                ?: state.lastCapturedSnapshot
+                            onOpenRuleStudio(seed, state.symbol, state.timeframe)
+                        }) {
                             Text("Create Rule", fontSize = 11.sp, color = TextPri)
                         }
                     }
@@ -341,36 +374,28 @@ fun ChartScreen(viewModel: ChartViewModel) {
                     if (state.ipcHealth.detail.isNotBlank()) {
                         Text(state.ipcHealth.detail, color = TextSec, fontSize = 11.sp)
                     }
-                    Text(
-                        text = "Provenance on local chart captures: ${ObservationProvenance.DMIATRL2_CHART_ONLY.name} (until Scanner /snapshot IPC is added). Missing Scanner telemetry is never fabricated from OHLCV.",
-                        color = TextSec,
-                        fontSize = 11.sp
-                    )
+                    state.ipcHealthDto?.let { h ->
+                        Text(
+                            text = "Universe: ${h.universeSymbolCount} · Rows: ${h.snapshotRowCount} · WS: ${h.wsState}\nML Harvest v${h.mlHarvestSchemaVersion} (${if (h.mlHarvestEnabled) "ON" else "OFF"}) · fp=${h.mlHarvestHeaderFingerprint.take(10)}",
+                            color = TextSec,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    state.snapshotCheckNote?.let { note ->
+                        Text(
+                            text = note,
+                            color = if (state.matchedSnapshotRow != null) BullGreen else WarnAmber,
+                            fontSize = 10.sp
+                        )
+                    }
                     Text("OI Status (TSI): ${state.oiCoverage.status.label}", color = WarnAmber, fontSize = 11.sp)
                     state.oiCoverage.message?.let { Text(it, color = TextSec, fontSize = 10.sp) }
-                    Text("Local chart-only captures saved: ${state.capturedCount}", color = TextPri, fontSize = 11.sp)
+                    Text("Local chart captures saved: ${state.capturedCount}", color = TextPri, fontSize = 11.sp)
                 }
             },
             confirmButton = {
                 TextButton(onClick = { viewModel.dismissTelemetryInspector() }) { Text("Close", color = AccentCyan) }
-            }
-        )
-    }
-
-    if (state.showCreateRuleHandoff) {
-        AlertDialog(
-            containerColor = PanelDark,
-            onDismissRequest = { viewModel.dismissCreateRuleHandoff() },
-            title = { Text("Create Rule (Part 2 Handoff)", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    text = "Rule Studio & Harvester UI are intentionally deferred to Part 2. Your current ${state.selection?.let { it::class.simpleName } ?: "selection"} on ${state.symbol} ${state.timeframe.label} will seed Part 2's canonical disabled ResearchRule.",
-                    color = TextSec,
-                    fontSize = 12.sp
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.dismissCreateRuleHandoff() }) { Text("OK", color = AccentCyan) }
             }
         )
     }

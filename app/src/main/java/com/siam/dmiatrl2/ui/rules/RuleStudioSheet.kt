@@ -1,0 +1,609 @@
+package com.siam.dmiatrl2.ui.rules
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.harvester.AllowedExportType
+import com.siam.dmiatrl2.core.harvester.OutcomeStatus
+import com.siam.dmiatrl2.core.rules.ConditionOp
+import com.siam.dmiatrl2.core.rules.FieldValueType
+import com.siam.dmiatrl2.core.rules.RuleDirection
+import com.siam.dmiatrl2.core.rules.RuleLogicOp
+import com.siam.dmiatrl2.core.rules.TelemetryCategory
+import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
+import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
+import java.util.Locale
+
+private val BgDark = Color(0xFF0D1117)
+private val PanelDark = Color(0xFF131922)
+private val BorderDark = Color(0xFF212A36)
+private val TextPri = Color(0xFFE6EDF3)
+private val TextSec = Color(0xFF9BA6B2)
+private val AccentCyan = Color(0xFF38BDF8)
+private val BullGreen = Color(0xFF16C784)
+private val BearRed = Color(0xFFEA3943)
+private val WarnAmber = Color(0xFFF59E0B)
+
+/**
+ * Scanner-equivalent **Rule Studio & Telemetry Harvester** full-screen sheet.
+ * Tabs: Rules, Events, Outcomes, ML Harvest (NO PaperBot tab/execution).
+ * Exports strictly restricted to TRAJECTORY_EXPORT and ML_HARVEST_EXPORT.
+ */
+@Composable
+fun RuleStudioSheet(
+    viewModel: RuleStudioViewModel,
+    onDismiss: () -> Unit
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "harvest.csv"
+            viewModel.importHarvestArchiveUri(uri, name)
+        }
+    }
+    val trajExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null) viewModel.exportToUri(AllowedExportType.TRAJECTORY_EXPORT, uri)
+    }
+    val harvestExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null) viewModel.exportToUri(AllowedExportType.ML_HARVEST_EXPORT, uri)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDark)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PanelDark)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Rule Studio & Harvester", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    val hc = when (state.ipcHealth.state) {
+                        ProviderHealthState.CONNECTED -> BullGreen
+                        ProviderHealthState.STALE -> WarnAmber
+                        ProviderHealthState.PERMISSION_DENIED, ProviderHealthState.ERROR -> BearRed
+                        else -> TextSec
+                    }
+                    Text("IPC: ${state.ipcHealth.state.label} · ${state.ipcHealth.detail}", color = hc, fontSize = 10.sp, maxLines = 1)
+                }
+                IconButton(onClick = { viewModel.refreshIpcOverview() }) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh IPC", tint = AccentCyan)
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Close Studio", tint = TextSec)
+                }
+            }
+
+            // Tab Strip (NO PaperBot)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PanelDark)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                StudioTab.entries.forEach { tab ->
+                    val sel = state.activeTab == tab
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (sel) AccentCyan.copy(alpha = 0.2f) else BgDark,
+                        border = BorderStroke(1.dp, if (sel) AccentCyan else BorderDark),
+                        modifier = Modifier.clickable { viewModel.selectTab(tab) }
+                    ) {
+                        Text(
+                            tab.label,
+                            color = if (sel) AccentCyan else TextSec,
+                            fontSize = 11.sp,
+                            fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
+            if (state.isBusy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp), color = AccentCyan, trackColor = BorderDark)
+            }
+            state.notice?.let { msg ->
+                Text(msg, color = AccentCyan, fontSize = 10.sp, modifier = Modifier.fillMaxWidth().background(PanelDark).padding(horizontal = 12.dp, vertical = 4.dp))
+            }
+            HorizontalDivider(color = BorderDark)
+
+            // Tab body
+            when (state.activeTab) {
+                StudioTab.RULES -> RulesTabContent(state, viewModel)
+                StudioTab.EVENTS -> EventsTabContent(state, viewModel)
+                StudioTab.OUTCOMES -> OutcomesTabContent(state)
+                StudioTab.ML_HARVEST -> MlHarvestTabContent(
+                    state = state,
+                    viewModel = viewModel,
+                    onPickImport = { importLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "application/zip", "*/*")) },
+                    onExportTrajectories = { trajExportLauncher.launch("dmiatrl2_trajectories.csv") },
+                    onExportHarvest = { harvestExportLauncher.launch("dmiatrl2_ml_harvest.csv") }
+                )
+            }
+        }
+    }
+
+    state.selectedTrajectoryEvent?.let { ev ->
+        TrajectoryTableDialog(
+            event = ev,
+            onCreateRuleFromRow = { pt -> viewModel.seedMethod3FromTrajectoryPoint(ev, pt) },
+            onDismiss = { viewModel.dismissTrajectory() }
+        )
+    }
+}
+
+@Composable
+private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+    Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Authoring mode buttons
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.LIST) }) {
+                Text("Saved (${state.rules.size})", fontSize = 11.sp, color = if (state.editorMode == RuleEditorMode.LIST) AccentCyan else TextSec)
+            }
+            OutlinedButton(onClick = { viewModel.startNewJsonRule() }) {
+                Text("JSON Editor", fontSize = 11.sp, color = AccentCyan)
+            }
+            OutlinedButton(onClick = { viewModel.startNewVisualRule() }) {
+                Text("Visual Builder", fontSize = 11.sp, color = BullGreen)
+            }
+            OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.TELEMETRY_DRAFT) }) {
+                Text("From Telemetry", fontSize = 11.sp, color = WarnAmber)
+            }
+        }
+
+        if (state.validationErrors.isNotEmpty()) {
+            Surface(shape = RoundedCornerShape(6.dp), color = BearRed.copy(alpha = 0.14f), border = BorderStroke(1.dp, BearRed)) {
+                Column(modifier = Modifier.padding(8.dp)) {
+                    state.validationErrors.forEach { err ->
+                        Text("• $err", color = BearRed, fontSize = 10.sp)
+                    }
+                }
+            }
+        }
+
+        when (state.editorMode) {
+            RuleEditorMode.LIST -> {
+                if (state.rules.isEmpty()) {
+                    Text(
+                        "No saved rules yet. Use JSON Editor, Visual Builder, or Telemetry-Based Creation (saves DISABLED by default).",
+                        color = TextSec, fontSize = 12.sp, modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(state.rules, key = { it.id }) { r ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = PanelDark,
+                                border = BorderStroke(1.dp, BorderDark),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(r.name, color = TextPri, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                        DirectionBadge(r.direction)
+                                        Switch(checked = r.enabled, onCheckedChange = { viewModel.toggleRuleEnabled(r) })
+                                    }
+                                    Text(
+                                        "rev.${r.revision} · ${r.authoringPath.label} · TF=${r.timeframeScope?.label ?: "ANY"} · ${r.groups.sumOf { it.conditions.count { c -> c.enabled } }} conds" +
+                                            (r.provenance?.relativeStepLabel?.let { " · from $it" } ?: ""),
+                                        color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        TextButton(onClick = { viewModel.editExistingRule(r, asJson = false) }) { Text("Edit Visual", fontSize = 10.sp, color = AccentCyan) }
+                                        TextButton(onClick = { viewModel.editExistingRule(r, asJson = true) }) { Text("Edit JSON", fontSize = 10.sp, color = TextPri) }
+                                        IconButton(onClick = { viewModel.deleteRule(r) }) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = BearRed)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            RuleEditorMode.JSON_EDITOR -> {
+                Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Method 1: Manual JSON Editor (canonical ResearchRule)", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    OutlinedTextField(
+                        value = state.jsonDraftText,
+                        onValueChange = viewModel::updateJsonText,
+                        modifier = Modifier.fillMaxWidth().height(340.dp),
+                        textStyle = androidx.compose.ui.text.TextStyle(color = TextPri, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    )
+                    Button(onClick = { viewModel.saveFromJsonEditor() }) { Text("Validate & Save Rule") }
+                }
+            }
+
+            RuleEditorMode.VISUAL_BUILDER -> {
+                VisualBuilderBody(state, viewModel)
+            }
+
+            RuleEditorMode.TELEMETRY_DRAFT -> {
+                TelemetryMethod3Body(state, viewModel)
+            }
+        }
+    }
+}
+
+@Composable
+private fun VisualBuilderBody(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+    val draft = state.draftRule
+    var showAddField by remember { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Method 2: Visual Builder", color = BullGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        OutlinedTextField(
+            value = draft.name,
+            onValueChange = { name -> viewModel.updateDraftRule { it.copy(name = name) } },
+            label = { Text("Rule Name") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        DirectionAndScopeRow(draft.direction, draft.timeframeScope, draft.rootLogic,
+            onDirection = { d -> viewModel.updateDraftRule { it.copy(direction = d) } },
+            onTimeframe = { tf -> viewModel.updateDraftRule { it.copy(timeframeScope = tf) } },
+            onLogic = { l -> viewModel.updateDraftRule { it.copy(rootLogic = l) } }
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(onClick = { showAddField = true }) { Text("+ Add Condition", fontSize = 11.sp, color = AccentCyan) }
+            DropdownMenu(expanded = showAddField, onDismissRequest = { showAddField = false }) {
+                TelemetryFieldCatalog.ALL.forEach { spec ->
+                    DropdownMenuItem(
+                        text = { Text("${spec.category.label} · ${spec.label}", fontSize = 11.sp) },
+                        onClick = {
+                            showAddField = false
+                            viewModel.addConditionFromCatalog(spec.id)
+                        }
+                    )
+                }
+            }
+            Text("Enabled on save:", color = TextSec, fontSize = 10.sp)
+            Switch(checked = draft.enabled, onCheckedChange = { en -> viewModel.updateDraftRule { it.copy(enabled = en) } })
+        }
+        draft.groups.forEach { grp ->
+            grp.conditions.forEach { c ->
+                val spec = TelemetryFieldCatalog.find(c.fieldId)
+                Surface(shape = RoundedCornerShape(6.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Checkbox(checked = c.enabled, onCheckedChange = { viewModel.toggleCondition(grp.id, c.id) })
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(spec?.label ?: c.fieldId, color = TextPri, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            val desc = when (c.fieldType) {
+                                FieldValueType.NUMBER -> "${c.op.name} ${c.numericValue ?: c.minValue}"
+                                FieldValueType.ENUM -> "${c.op.name} ${c.enumValue}"
+                                FieldValueType.BOOLEAN -> "${c.op.name} ${c.booleanValue}"
+                            }
+                            Text(desc, color = AccentCyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        }
+                        IconButton(onClick = { viewModel.removeCondition(grp.id, c.id) }) {
+                            Icon(Icons.Default.Delete, contentDescription = "Remove", tint = BearRed)
+                        }
+                    }
+                }
+            }
+        }
+        Button(onClick = { viewModel.saveCurrentDraft() }) { Text("Save ResearchRule") }
+    }
+}
+
+@Composable
+private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+    val draft = state.draftRule
+    var query by remember { mutableStateOf("") }
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Method 3: Telemetry-Based Creation (ALWAYS saves DISABLED)", color = WarnAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        if (draft.groups.all { it.conditions.isEmpty() }) {
+            Text("Pick an observation to auto-load all compatible telemetry fields grouped by category:", color = TextSec, fontSize = 11.sp)
+            val sources = (state.liveSnapshots + state.importedSnapshots).take(12)
+            if (sources.isEmpty()) {
+                Text("No live /snapshot or imported ML Harvest rows yet. Refresh IPC or import a CSV/ZIP in ML Harvest tab.", color = TextSec, fontSize = 11.sp)
+            } else {
+                sources.forEach { snap ->
+                    Surface(
+                        shape = RoundedCornerShape(6.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark),
+                        modifier = Modifier.fillMaxWidth().clickable { viewModel.seedMethod3FromSnapshot(snap) }
+                    ) {
+                        Text(
+                            "${snap.symbol} ${snap.timeframe} · ${snap.numericValues.size} nums · ${snap.provenance.label}",
+                            color = TextPri, fontSize = 11.sp, modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            }
+        } else {
+            OutlinedTextField(
+                value = draft.name,
+                onValueChange = { name -> viewModel.updateDraftRule { it.copy(name = name) } },
+                label = { Text("Draft Rule Name") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+            )
+            DirectionAndScopeRow(draft.direction, draft.timeframeScope, draft.rootLogic,
+                onDirection = { d -> viewModel.updateDraftRule { it.copy(direction = d) } },
+                onTimeframe = { tf -> viewModel.updateDraftRule { it.copy(timeframeScope = tf) } },
+                onLogic = { l -> viewModel.updateDraftRule { it.copy(rootLogic = l) } }
+            )
+            OutlinedTextField(
+                value = query, onValueChange = { query = it },
+                label = { Text("Filter fields (keeps selections)") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+            )
+            val totalSelected = draft.groups.sumOf { g -> g.conditions.count { it.enabled } }
+            Text("Selected conditions: $totalSelected · Provenance: ${draft.provenance?.source?.label ?: "?"}${draft.provenance?.relativeStepLabel?.let { " ($it)" } ?: ""}", color = AccentCyan, fontSize = 10.sp)
+
+            val q = query.trim().lowercase(Locale.US)
+            draft.groups.forEach { grp ->
+                val catLabel = grp.id.removePrefix("grp-").replace('_', ' ').uppercase(Locale.US)
+                val visible = grp.conditions.filter { c ->
+                    if (q.isEmpty()) true else {
+                        val lbl = TelemetryFieldCatalog.find(c.fieldId)?.label?.lowercase(Locale.US).orEmpty()
+                        c.fieldId.lowercase(Locale.US).contains(q) || lbl.contains(q)
+                    }
+                }
+                if (visible.isNotEmpty()) {
+                    Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(catLabel, color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                TextButton(onClick = { viewModel.toggleGroupConditions(grp.id, true) }) { Text("All", fontSize = 9.sp) }
+                                TextButton(onClick = { viewModel.toggleGroupConditions(grp.id, false) }) { Text("None", fontSize = 9.sp) }
+                                TextButton(onClick = { viewModel.removeGroup(grp.id) }) { Text("Remove Group", fontSize = 9.sp, color = BearRed) }
+                            }
+                            visible.forEach { c ->
+                                val spec = TelemetryFieldCatalog.find(c.fieldId)
+                                val valText = when (c.fieldType) {
+                                    FieldValueType.NUMBER -> c.numericValue?.let { String.format(Locale.US, "%.3f", it) } ?: "—"
+                                    FieldValueType.ENUM -> c.enumValue ?: "—"
+                                    FieldValueType.BOOLEAN -> c.booleanValue?.toString() ?: "—"
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = c.enabled, onCheckedChange = { viewModel.toggleCondition(grp.id, c.id) })
+                                    Text("${spec?.label ?: c.fieldId} = $valText", color = if (c.enabled) TextPri else TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { viewModel.saveCurrentDraft(forceDisabled = true) }) { Text("Save Disabled Draft") }
+                OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.JSON_EDITOR) }) { Text("Inspect JSON", fontSize = 11.sp) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EventsTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+    Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { viewModel.syncTrajectoriesFromIpc() }) {
+                Text("Pull /trajectories", fontSize = 11.sp, color = AccentCyan)
+            }
+        }
+        if (state.events.isEmpty()) {
+            Text("No events or trajectories loaded yet. Tap Refresh IPC or Pull /trajectories.", color = TextSec, fontSize = 12.sp)
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(state.events, key = { it.eventId }) { ev ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark),
+                        modifier = Modifier.fillMaxWidth().clickable { viewModel.openTrajectory(ev) }
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("${ev.symbol} · ${ev.timeframe.label}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                Text(ev.recordingStatus.label, color = WarnAmber, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Text(
+                                "${ev.ruleName ?: "Observation"} · ${ev.points.size} pts · ${ev.provenance.label}",
+                                color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
+                            )
+                            Text("Tap to open selectable t-N..t0..t+N trajectory table", color = AccentCyan, fontSize = 9.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OutcomesTabContent(state: RuleStudioUiState) {
+    Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (state.outcomes.isEmpty()) {
+            Text("No outcomes returned from /outcomes IPC yet.", color = TextSec, fontSize = 12.sp)
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(state.outcomes, key = { it.outcomeId }) { o ->
+                    Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("${o.symbol} ${o.timeframe.label}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                DirectionBadge(o.direction)
+                                Text(o.status.label, color = if (o.status == OutcomeStatus.RESOLVED) BullGreen else WarnAmber, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            }
+                            val retText = if (o.direction == RuleDirection.NEUTRAL) {
+                                "Raw move: ${o.rawReturnPct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"} (neutral — no win/loss)"
+                            } else {
+                                "Dir return: ${o.directionalReturnPct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"} (raw ${o.rawReturnPct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"})"
+                            }
+                            Text("Entry ${o.entryPrice} → ${o.exitPrice ?: o.currentPrice} · $retText", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MlHarvestTabContent(
+    state: RuleStudioUiState,
+    viewModel: RuleStudioViewModel,
+    onPickImport: () -> Unit,
+    onExportTrajectories: () -> Unit,
+    onExportHarvest: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxSize().padding(10.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Scanner ML Harvest Status (/health)", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                val h = state.healthDto
+                if (h == null) {
+                    Text("Not loaded yet — tap Refresh IPC in header.", color = TextSec, fontSize = 11.sp)
+                } else {
+                    Text("Schema v${h.mlHarvestSchemaVersion} · Enabled=${h.mlHarvestEnabled} · Date=${h.mlHarvestActiveUtcDate}", color = TextPri, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Text("Fingerprint: ${h.mlHarvestHeaderFingerprint.take(24)}…", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    Text("Universe: ${h.universeSymbolCount} · Live Rows: ${h.snapshotRowCount} · Active TFs: ${h.activeTimeframes.joinToString()}", color = TextSec, fontSize = 10.sp)
+                }
+                Text("Local imported/streamed snapshots: ${state.importedSnapshots.size}", color = BullGreen, fontSize = 11.sp)
+            }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { viewModel.syncMlHarvestFromIpc() }) { Text("Stream /ml_harvest", fontSize = 11.sp) }
+            OutlinedButton(onClick = onPickImport) { Text("Import CSV / ZIP", fontSize = 11.sp) }
+        }
+
+        HorizontalDivider(color = BorderDark)
+        Text("Permitted Exports (STRICTLY RESTRICTED)", color = WarnAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text("Only Trajectory Export and ML Harvest Export are allowed in DMIATRL2.", color = TextSec, fontSize = 10.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onExportTrajectories) {
+                Text(AllowedExportType.TRAJECTORY_EXPORT.label, fontSize = 11.sp, color = AccentCyan)
+            }
+            OutlinedButton(onClick = onExportHarvest) {
+                Text(AllowedExportType.ML_HARVEST_EXPORT.label, fontSize = 11.sp, color = BullGreen)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DirectionBadge(direction: RuleDirection) {
+    val col = when (direction) {
+        RuleDirection.BULLISH -> BullGreen
+        RuleDirection.BEARISH -> BearRed
+        RuleDirection.NEUTRAL -> TextSec
+    }
+    Surface(shape = RoundedCornerShape(4.dp), color = col.copy(alpha = 0.16f), border = BorderStroke(1.dp, col.copy(alpha = 0.5f))) {
+        Text(direction.label, color = col, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+    }
+}
+
+@Composable
+private fun DirectionAndScopeRow(
+    direction: RuleDirection,
+    tf: ChartTimeframe?,
+    logic: RuleLogicOp,
+    onDirection: (RuleDirection) -> Unit,
+    onTimeframe: (ChartTimeframe?) -> Unit,
+    onLogic: (RuleLogicOp) -> Unit
+) {
+    Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        RuleDirection.entries.forEach { d ->
+            val sel = direction == d
+            Surface(
+                shape = RoundedCornerShape(5.dp),
+                color = if (sel) AccentCyan.copy(alpha = 0.2f) else BgDark,
+                border = BorderStroke(1.dp, if (sel) AccentCyan else BorderDark),
+                modifier = Modifier.clickable { onDirection(d) }
+            ) {
+                Text(d.label, color = if (sel) AccentCyan else TextSec, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+            }
+        }
+        Spacer(modifier = Modifier.padding(2.dp))
+        RuleLogicOp.entries.forEach { l ->
+            val sel = logic == l
+            Surface(
+                shape = RoundedCornerShape(5.dp),
+                color = if (sel) WarnAmber.copy(alpha = 0.2f) else BgDark,
+                border = BorderStroke(1.dp, if (sel) WarnAmber else BorderDark),
+                modifier = Modifier.clickable { onLogic(l) }
+            ) {
+                Text(l.name, color = if (sel) WarnAmber else TextSec, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+            }
+        }
+        ChartTimeframe.entries.forEach { candidate ->
+            val sel = tf == candidate
+            Surface(
+                shape = RoundedCornerShape(5.dp),
+                color = if (sel) BullGreen.copy(alpha = 0.2f) else BgDark,
+                border = BorderStroke(1.dp, if (sel) BullGreen else BorderDark),
+                modifier = Modifier.clickable { onTimeframe(if (sel) null else candidate) }
+            ) {
+                Text(candidate.label, color = if (sel) BullGreen else TextSec, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp))
+            }
+        }
+    }
+}
