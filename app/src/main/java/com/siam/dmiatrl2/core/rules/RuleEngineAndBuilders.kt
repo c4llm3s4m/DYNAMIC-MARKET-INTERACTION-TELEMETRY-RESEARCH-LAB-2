@@ -5,8 +5,34 @@ import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import kotlinx.serialization.json.Json
+import java.math.BigDecimal
 import java.util.UUID
 import kotlin.math.abs
+
+/**
+ * Formats finite doubles cleanly without scientific notation (e.g., `49952.8`, `-0.25`, `0.00012`).
+ */
+fun formatPlainNumber(value: Double): String {
+    if (!value.isFinite()) return ""
+    return BigDecimal.valueOf(value).stripTrailingZeros().toPlainString()
+}
+
+/**
+ * Human-friendly compact operator labels used in inline Visual Builder dropdowns.
+ */
+fun ConditionOp.displaySymbol(): String = when (this) {
+    ConditionOp.GT -> ">"
+    ConditionOp.GTE -> ">="
+    ConditionOp.LT -> "<"
+    ConditionOp.LTE -> "<="
+    ConditionOp.EQ -> "=="
+    ConditionOp.NEQ -> "!="
+    ConditionOp.BETWEEN -> "BETWEEN"
+    ConditionOp.APPROX_EQ -> "≈"
+    ConditionOp.DELTA_GTE -> "Δ>="
+    ConditionOp.DELTA_LTE -> "Δ<="
+    ConditionOp.IN -> "IN"
+}
 
 /** Canonical JSON codec shared by Method 1 (JSON Editor) and SQLite persistence. */
 object RuleJsonCodec {
@@ -30,6 +56,55 @@ data class RuleValidationResult(
 )
 
 object RuleValidator {
+    /** Validates a single condition and returns a concise inline error hint or null if valid. */
+    fun validateCondition(c: RuleCondition): String? {
+        val spec = TelemetryFieldCatalog.find(c.fieldId)
+            ?: return "Unsupported or non-catalog field '${c.fieldId}'."
+        if (spec.type != c.fieldType) {
+            return "Field '${c.fieldId}' expects type ${spec.type}, got ${c.fieldType}."
+        }
+        return when (c.fieldType) {
+            FieldValueType.NUMBER -> when (c.op) {
+                ConditionOp.BETWEEN -> {
+                    val minV = c.minValue
+                    val maxV = c.maxValue
+                    when {
+                        minV == null || !minV.isFinite() || maxV == null || !maxV.isFinite() ->
+                            "BETWEEN on '${c.fieldId}' requires finite minValue and maxValue."
+                        minV > maxV ->
+                            "BETWEEN on '${c.fieldId}' has min (${formatPlainNumber(minV)}) > max (${formatPlainNumber(maxV)})."
+                        else -> null
+                    }
+                }
+                ConditionOp.GT, ConditionOp.GTE, ConditionOp.LT, ConditionOp.LTE,
+                ConditionOp.EQ, ConditionOp.NEQ, ConditionOp.APPROX_EQ,
+                ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE -> {
+                    val v = c.numericValue
+                    if (v == null || !v.isFinite()) {
+                        "Condition '${c.fieldId}' (${c.op.displaySymbol()}) requires a finite numericValue."
+                    } else null
+                }
+                ConditionOp.IN -> "Operator IN is only supported for categorical/enum fields."
+            }
+            FieldValueType.ENUM -> when (c.op) {
+                ConditionOp.EQ, ConditionOp.NEQ -> {
+                    if (c.enumValue.isNullOrBlank()) "Select a value for '${c.fieldId}'." else null
+                }
+                ConditionOp.IN -> {
+                    val cleaned = c.enumValues.filter { it.isNotBlank() }
+                    if (cleaned.isEmpty()) "Select at least one value for '${c.fieldId}' IN." else null
+                }
+                else -> "Enum field '${c.fieldId}' only supports ==, !=, or IN."
+            }
+            FieldValueType.BOOLEAN -> when (c.op) {
+                ConditionOp.EQ, ConditionOp.NEQ -> {
+                    if (c.booleanValue == null) "Boolean condition '${c.fieldId}' requires true or false." else null
+                }
+                else -> "Boolean field '${c.fieldId}' only supports == / !=."
+            }
+        }
+    }
+
     fun validate(rule: ResearchRule): RuleValidationResult {
         val errors = ArrayList<String>()
         val warnings = ArrayList<String>()
@@ -45,51 +120,8 @@ object RuleValidator {
 
         for (grp in rule.groups) {
             for (c in grp.conditions) {
-                val spec = TelemetryFieldCatalog.find(c.fieldId)
-                if (spec == null) {
-                    errors.add("Unsupported or non-catalog field '${c.fieldId}'.")
-                    continue
-                }
-                if (spec.type != c.fieldType) {
-                    errors.add("Field '${c.fieldId}' expects type ${spec.type}, got ${c.fieldType}.")
-                }
-                when (c.fieldType) {
-                    FieldValueType.NUMBER -> when (c.op) {
-                        ConditionOp.BETWEEN -> {
-                            val minV = c.minValue
-                            val maxV = c.maxValue
-                            if (minV == null || !minV.isFinite() || maxV == null || !maxV.isFinite()) {
-                                errors.add("BETWEEN on '${c.fieldId}' requires finite minValue and maxValue.")
-                            } else if (minV > maxV) {
-                                errors.add("BETWEEN on '${c.fieldId}' has minValue > maxValue.")
-                            }
-                        }
-                        ConditionOp.GT, ConditionOp.GTE, ConditionOp.LT, ConditionOp.LTE,
-                        ConditionOp.EQ, ConditionOp.NEQ, ConditionOp.APPROX_EQ,
-                        ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE -> {
-                            val v = c.numericValue
-                            if (v == null || !v.isFinite()) {
-                                errors.add("Condition '${c.fieldId}' (${c.op}) requires a finite numericValue.")
-                            }
-                        }
-                    }
-                    FieldValueType.ENUM -> {
-                        if (c.op != ConditionOp.EQ && c.op != ConditionOp.NEQ) {
-                            errors.add("Enum field '${c.fieldId}' only supports EQ / NEQ.")
-                        }
-                        if (c.enumValue.isNullOrBlank()) {
-                            errors.add("Enum condition '${c.fieldId}' requires a non-blank enumValue.")
-                        }
-                    }
-                    FieldValueType.BOOLEAN -> {
-                        if (c.op != ConditionOp.EQ && c.op != ConditionOp.NEQ) {
-                            errors.add("Boolean field '${c.fieldId}' only supports EQ / NEQ.")
-                        }
-                        if (c.booleanValue == null) {
-                            errors.add("Boolean condition '${c.fieldId}' requires a booleanValue.")
-                        }
-                    }
-                }
+                if (!c.enabled) continue
+                validateCondition(c)?.let { errors.add(it) }
             }
         }
 
@@ -329,14 +361,18 @@ object ResearchRuleEvaluator {
                         val tol = maxOf(abs(target) * tolPct, 1e-6)
                         abs(actual - target) <= tol
                     }
+                    ConditionOp.IN -> null
                 }
             }
             FieldValueType.ENUM -> {
                 val actual = s.enumValues[c.fieldId] ?: return null
-                val target = c.enumValue ?: return null
                 when (c.op) {
-                    ConditionOp.EQ -> actual.equals(target, ignoreCase = true)
-                    ConditionOp.NEQ -> !actual.equals(target, ignoreCase = true)
+                    ConditionOp.EQ -> c.enumValue?.let { actual.equals(it, ignoreCase = true) }
+                    ConditionOp.NEQ -> c.enumValue?.let { !actual.equals(it, ignoreCase = true) }
+                    ConditionOp.IN -> {
+                        val set = c.enumValues.filter { it.isNotBlank() }
+                        if (set.isEmpty()) null else set.any { actual.equals(it, ignoreCase = true) }
+                    }
                     else -> null
                 }
             }

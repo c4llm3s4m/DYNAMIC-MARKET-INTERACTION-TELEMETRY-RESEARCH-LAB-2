@@ -24,14 +24,98 @@ data class TelemetryFieldSpec(
 )
 
 /**
- * Scanner `TelemetryCatalog`-compatible field registry.
- * Only fields listed here are rule-compatible and eligible for auto-selection in Method 3.
+ * Scanner `TelemetryCatalog`-compatible field registry with exact case-sensitive
+ * enum strings verified directly against PerpRadarScanner engines (read-only).
  */
 object TelemetryFieldCatalog {
 
+    val OI_ACTIVE_REGIMES = listOf(
+        "NEW LONGS",
+        "NEW SHORTS",
+        "SHORT EXIT",
+        "LONG EXIT",
+        "NEUTRAL"
+    )
+
+    val OI_20B_REGIMES = listOf(
+        "NEW LONG EXPANSION",
+        "NEW SHORT EXPANSION",
+        "SHORT COVERING RALLY",
+        "LONG LIQUIDATION CASCADE",
+        "BALANCED OI TRAJECTORY"
+    )
+
+    val FLOW_REGIMES = listOf(
+        "EXPANSIVE BUYING",
+        "ASK ABSORPTION",
+        "SHORT TRAP",
+        "THIN-ASK DRIFT",
+        "EXPANSIVE SELLING",
+        "BID ABSORPTION",
+        "LONG TRAP",
+        "THIN-BID DROP",
+        "BALANCED FLOW"
+    )
+
+    val CONFIRMED_STAGES = listOf(
+        "EARLY BULL",
+        "ESTABLISHED BULL",
+        "LATE-STAGE BULL",
+        "BULL EXHAUSTION",
+        "DISTRIBUTION",
+        "EARLY / ESTABLISHED BEAR",
+        "LATE-STAGE BEAR / SQUEEZE RISK",
+        "RANGEBOUND / ROTATION"
+    )
+
+    val BEAR_SUB_STAGES = listOf(
+        "NONE",
+        "EARLY_BEAR",
+        "ESTABLISHED_BEAR"
+    )
+
+    val CONSENSUS_STATES = listOf(
+        "SMART MONEY DOMINANCE",
+        "LONG TRAP",
+        "SHORT TRAP",
+        "BULLISH ABSORPTION TRAP",
+        "BEARISH DISTRIBUTION WALL",
+        "STRONG BULLISH CONTINUATION",
+        "STRONG BEARISH CONTINUATION",
+        "LONG LIQUIDATION CASCADE",
+        "CAPITULATION REVERSAL",
+        "SHORT SQUEEZE",
+        "DISTRIBUTION",
+        "ACCUMULATION",
+        "NEUTRAL"
+    )
+
+    val INTENT_STATES = listOf(
+        "SHORT SQUEEZE",
+        "LONG LIQUIDATION",
+        "BULL TRAP FORMING",
+        "BEAR TRAP FORMING",
+        "INITIATIVE BUYING",
+        "INITIATIVE SHORTING",
+        "INITIATIVE BUYING (UNCONFIRMED)",
+        "INITIATIVE SHORTING (UNCONFIRMED)",
+        "INVENTORY TRANSFER",
+        "PROFIT TAKING",
+        "SHORT COVERING",
+        "NEUTRAL AUCTION"
+    )
+
+    val TRADEABILITY_TIERS = listOf(
+        "PREMIUM",
+        "GOOD",
+        "CHOPPY",
+        "VERY POOR",
+        "DO NOT TOUCH"
+    )
+
     val ALL: List<TelemetryFieldSpec> = listOf(
         // Price / Structure
-        TelemetryFieldSpec("LIVE_PRICE", "Live Price", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 200_000.0),
+        TelemetryFieldSpec("LIVE_PRICE", "Live Price", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 150_000.0),
         TelemetryFieldSpec("STRUCT", "Structural Score", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 100.0),
         TelemetryFieldSpec("TACT", "Tactical Score", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 100.0),
         TelemetryFieldSpec("SR_RANGE_POS_50", "S/R Range Pos (50b)", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 1.0),
@@ -56,14 +140,8 @@ object TelemetryFieldCatalog {
         TelemetryFieldSpec("OI_DELTA_STREAK_SCANS", "OI Δ Streak (Scans)", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -20.0, 20.0),
         TelemetryFieldSpec("MARK_INDEX_BASIS", "Mark/Index Basis %", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -2.0, 2.0, unit = "%"),
         TelemetryFieldSpec("FUNDING_RATE", "Funding Rate %", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -0.5, 0.5, unit = "%"),
-        TelemetryFieldSpec(
-            "OI_REGIME", "OI Active Regime", FieldValueType.ENUM, TelemetryCategory.OI_POSITIONING,
-            enumOptions = listOf("LONG BUILDUP", "SHORT BUILDUP", "LONG UNWIND", "SHORT COVER", "NEUTRAL")
-        ),
-        TelemetryFieldSpec(
-            "OI_20B_REGIME", "OI 20b Regime", FieldValueType.ENUM, TelemetryCategory.OI_POSITIONING,
-            enumOptions = listOf("LONG BUILDUP", "SHORT BUILDUP", "LONG UNWIND", "SHORT COVER", "NEUTRAL")
-        ),
+        TelemetryFieldSpec("OI_REGIME", "OI Active Regime", FieldValueType.ENUM, TelemetryCategory.OI_POSITIONING, enumOptions = OI_ACTIVE_REGIMES),
+        TelemetryFieldSpec("OI_20B_REGIME", "OI 20b Regime", FieldValueType.ENUM, TelemetryCategory.OI_POSITIONING, enumOptions = OI_20B_REGIMES),
 
         // Order Flow
         TelemetryFieldSpec("DELTA_PCT", "Order Flow Δ%", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, -100.0, 100.0, unit = "%"),
@@ -75,33 +153,15 @@ object TelemetryFieldCatalog {
         TelemetryFieldSpec("EFFORT_PACE", "Effort Pace", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 10.0),
         TelemetryFieldSpec("CLOSED_EFFORT_RATIO", "Closed Effort Ratio", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 10.0),
         TelemetryFieldSpec("MAX_CLOSED_EFFORT_RATIO_20", "Max Closed Effort (20b)", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 10.0),
-        TelemetryFieldSpec(
-            "FLOW_REGIME", "Order Flow Regime", FieldValueType.ENUM, TelemetryCategory.ORDER_FLOW,
-            enumOptions = listOf("ACCUMULATION", "DISTRIBUTION", "BREAKOUT", "ABSORPTION", "SHORT TRAP", "LONG TRAP", "NEUTRAL")
-        ),
+        TelemetryFieldSpec("FLOW_REGIME", "Order Flow Regime", FieldValueType.ENUM, TelemetryCategory.ORDER_FLOW, enumOptions = FLOW_REGIMES),
 
         // Campaign / Card 8
         TelemetryFieldSpec("TRADE", "Tradeability Score", FieldValueType.NUMBER, TelemetryCategory.CAMPAIGN_CARD8, 0.0, 100.0),
-        TelemetryFieldSpec(
-            "CONFIRMED_STAGE", "Confirmed Stage", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8,
-            enumOptions = listOf("EARLY_BULL", "BULL_TREND", "ROTATION", "EARLY_BEAR", "BEAR_TREND", "NEUTRAL")
-        ),
-        TelemetryFieldSpec(
-            "BEAR_SUB_STAGE", "Bear Sub-Stage", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8,
-            enumOptions = listOf("NONE", "BREAKDOWN", "CONTINUATION", "CAPITULATION", "RELIEF")
-        ),
-        TelemetryFieldSpec(
-            "CONSENSUS", "Flow Consensus", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8,
-            enumOptions = listOf("ALIGNED BULL", "ALIGNED BEAR", "MIXED", "SHORT TRAP", "LONG TRAP", "NEUTRAL")
-        ),
-        TelemetryFieldSpec(
-            "INTENT", "Market Intent", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8,
-            enumOptions = listOf("AGGRESSIVE BUY", "AGGRESSIVE SELL", "ABSORPTION", "UNWIND", "NEUTRAL")
-        ),
-        TelemetryFieldSpec(
-            "TRADEABILITY_TIER", "Tradeability Tier", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8,
-            enumOptions = listOf("A", "B", "C", "D")
-        ),
+        TelemetryFieldSpec("CONFIRMED_STAGE", "Confirmed Stage", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = CONFIRMED_STAGES),
+        TelemetryFieldSpec("BEAR_SUB_STAGE", "Bear Sub-Stage", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = BEAR_SUB_STAGES),
+        TelemetryFieldSpec("CONSENSUS", "Flow Consensus", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = CONSENSUS_STATES),
+        TelemetryFieldSpec("INTENT", "Market Intent", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = INTENT_STATES),
+        TelemetryFieldSpec("TRADEABILITY_TIER", "Tradeability Tier", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = TRADEABILITY_TIERS),
 
         // Context & Boolean Flags
         TelemetryFieldSpec("VOL_SCALE", "VALT Vol Scale", FieldValueType.NUMBER, TelemetryCategory.CONTEXT, 0.0, 5.0),
@@ -130,4 +190,25 @@ object TelemetryFieldCatalog {
         TelemetryCategory.entries.associateWith { cat -> ALL.filter { it.category == cat } }
 
     fun isRuleCompatible(fieldId: String): Boolean = fieldId in BY_ID
+
+    fun allowedOperatorsFor(type: FieldValueType): List<ConditionOp> = when (type) {
+        FieldValueType.NUMBER -> listOf(
+            ConditionOp.GT,
+            ConditionOp.GTE,
+            ConditionOp.LT,
+            ConditionOp.LTE,
+            ConditionOp.EQ,
+            ConditionOp.NEQ,
+            ConditionOp.BETWEEN,
+            ConditionOp.APPROX_EQ
+        )
+        FieldValueType.ENUM -> listOf(
+            ConditionOp.EQ,
+            ConditionOp.NEQ,
+            ConditionOp.IN
+        )
+        FieldValueType.BOOLEAN -> listOf(
+            ConditionOp.EQ
+        )
+    }
 }

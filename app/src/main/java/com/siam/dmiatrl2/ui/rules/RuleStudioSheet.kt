@@ -212,10 +212,16 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
             OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.LIST) }) {
                 Text("Saved (${state.rules.size})", fontSize = 11.sp, color = if (state.editorMode == RuleEditorMode.LIST) AccentCyan else TextSec)
             }
-            OutlinedButton(onClick = { viewModel.startNewJsonRule() }) {
+            OutlinedButton(onClick = {
+                if (state.editorMode == RuleEditorMode.LIST) viewModel.startNewJsonRule()
+                else viewModel.setEditorMode(RuleEditorMode.JSON_EDITOR)
+            }) {
                 Text("JSON Editor", fontSize = 11.sp, color = AccentCyan)
             }
-            OutlinedButton(onClick = { viewModel.startNewVisualRule() }) {
+            OutlinedButton(onClick = {
+                if (state.editorMode == RuleEditorMode.LIST) viewModel.startNewVisualRule()
+                else viewModel.setEditorMode(RuleEditorMode.VISUAL_BUILDER)
+            }) {
                 Text("Visual Builder", fontSize = 11.sp, color = BullGreen)
             }
             OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.TELEMETRY_DRAFT) }) {
@@ -301,9 +307,26 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
 @Composable
 private fun VisualBuilderBody(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
     val draft = state.draftRule
-    var showAddField by remember { mutableStateOf(false) }
+    var showAddFieldForGroup by remember { mutableStateOf<String?>(null) }
+    var cooldownText by remember(draft.id) { mutableStateOf(draft.cooldownScans.toString()) }
+    var horizonText by remember(draft.id) { mutableStateOf(draft.trackOutcomeMinutes.toString()) }
+
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Method 2: Visual Builder", color = BullGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Method 2: Visual Builder", color = BullGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = if (draft.enabled) BullGreen.copy(alpha = 0.16f) else BorderDark,
+                border = BorderStroke(1.dp, if (draft.enabled) BullGreen else TextSec.copy(alpha = 0.4f))
+            ) {
+                Text(
+                    if (draft.enabled) "ENABLED" else "DISABLED",
+                    color = if (draft.enabled) BullGreen else TextSec,
+                    fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            }
+        }
         OutlinedTextField(
             value = draft.name,
             onValueChange = { name -> viewModel.updateDraftRule { it.copy(name = name) } },
@@ -316,45 +339,94 @@ private fun VisualBuilderBody(state: RuleStudioUiState, viewModel: RuleStudioVie
             onTimeframe = { tf -> viewModel.updateDraftRule { it.copy(timeframeScope = tf) } },
             onLogic = { l -> viewModel.updateDraftRule { it.copy(rootLogic = l) } }
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = { showAddField = true }) { Text("+ Add Condition", fontSize = 11.sp, color = AccentCyan) }
-            DropdownMenu(expanded = showAddField, onDismissRequest = { showAddField = false }) {
-                TelemetryFieldCatalog.ALL.forEach { spec ->
-                    DropdownMenuItem(
-                        text = { Text("${spec.category.label} · ${spec.label}", fontSize = 11.sp) },
-                        onClick = {
-                            showAddField = false
-                            viewModel.addConditionFromCatalog(spec.id)
-                        }
-                    )
-                }
-            }
-            Text("Enabled on save:", color = TextSec, fontSize = 10.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = cooldownText,
+                onValueChange = { raw ->
+                    cooldownText = raw
+                    raw.toIntOrNull()?.let { v -> viewModel.updateDraftRule { r -> r.copy(cooldownScans = v) } }
+                },
+                label = { Text("Cooldown", fontSize = 9.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedTextField(
+                value = horizonText,
+                onValueChange = { raw ->
+                    horizonText = raw
+                    raw.toIntOrNull()?.let { v -> viewModel.updateDraftRule { r -> r.copy(trackOutcomeMinutes = v) } }
+                },
+                label = { Text("Horizon (m)", fontSize = 9.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
             Switch(checked = draft.enabled, onCheckedChange = { en -> viewModel.updateDraftRule { it.copy(enabled = en) } })
         }
-        draft.groups.forEach { grp ->
-            grp.conditions.forEach { c ->
-                val spec = TelemetryFieldCatalog.find(c.fieldId)
-                Surface(shape = RoundedCornerShape(6.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
-                    Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Checkbox(checked = c.enabled, onCheckedChange = { viewModel.toggleCondition(grp.id, c.id) })
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(spec?.label ?: c.fieldId, color = TextPri, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            val desc = when (c.fieldType) {
-                                FieldValueType.NUMBER -> "${c.op.name} ${c.numericValue ?: c.minValue}"
-                                FieldValueType.ENUM -> "${c.op.name} ${c.enumValue}"
-                                FieldValueType.BOOLEAN -> "${c.op.name} ${c.booleanValue}"
+
+        // Groups with explicit AND/OR combinators
+        draft.groups.forEachIndexed { idx, grp ->
+            if (idx > 0) {
+                Text("── ${draft.rootLogic.name} ──", color = WarnAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.CenterHorizontally))
+            }
+            Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Group ${idx + 1}", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                        RuleLogicOp.entries.forEach { logic ->
+                            val sel = grp.logic == logic
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = if (sel) WarnAmber.copy(alpha = 0.22f) else BgDark,
+                                border = BorderStroke(1.dp, if (sel) WarnAmber else BorderDark),
+                                modifier = Modifier.clickable { viewModel.setGroupLogic(grp.id, logic) }
+                            ) {
+                                Text(logic.name, color = if (sel) WarnAmber else TextSec, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
                             }
-                            Text(desc, color = AccentCyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                         }
-                        IconButton(onClick = { viewModel.removeCondition(grp.id, c.id) }) {
-                            Icon(Icons.Default.Delete, contentDescription = "Remove", tint = BearRed)
+                        if (draft.groups.size > 1) {
+                            IconButton(onClick = { viewModel.removeGroup(grp.id) }) {
+                                Icon(Icons.Default.Delete, contentDescription = "Remove group", tint = BearRed)
+                            }
+                        }
+                    }
+
+                    grp.conditions.forEach { c ->
+                        InlineConditionEditor(
+                            condition = c,
+                            rawError = state.rawConditionErrors[c.id],
+                            onToggleEnabled = { viewModel.toggleCondition(grp.id, c.id) },
+                            onUpdate = { transform -> viewModel.updateCondition(grp.id, c.id, transform) },
+                            onRawError = { err -> viewModel.setConditionRawError(c.id, err) },
+                            onRemove = { viewModel.removeCondition(grp.id, c.id) }
+                        )
+                    }
+
+                    OutlinedButton(onClick = { showAddFieldForGroup = grp.id }) {
+                        Text("+ Add Condition", fontSize = 10.sp, color = AccentCyan)
+                    }
+                    DropdownMenu(expanded = showAddFieldForGroup == grp.id, onDismissRequest = { showAddFieldForGroup = null }) {
+                        TelemetryFieldCatalog.ALL.forEach { spec ->
+                            DropdownMenuItem(
+                                text = { Text("${spec.category.label} · ${spec.label}", fontSize = 11.sp) },
+                                onClick = {
+                                    showAddFieldForGroup = null
+                                    viewModel.addConditionFromCatalog(spec.id, targetGroupId = grp.id)
+                                }
+                            )
                         }
                     }
                 }
             }
         }
-        Button(onClick = { viewModel.saveCurrentDraft() }) { Text("Save ResearchRule") }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { viewModel.addGroup(RuleLogicOp.AND) }) { Text("+ AND Group", fontSize = 10.sp, color = AccentCyan) }
+            OutlinedButton(onClick = { viewModel.addGroup(RuleLogicOp.OR) }) { Text("+ OR Group", fontSize = 10.sp, color = WarnAmber) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { viewModel.saveCurrentDraft() }) { Text("Save ResearchRule") }
+            OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.JSON_EDITOR) }) { Text("Inspect JSON", fontSize = 11.sp) }
+        }
     }
 }
 
@@ -419,16 +491,15 @@ private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudio
                                 TextButton(onClick = { viewModel.removeGroup(grp.id) }) { Text("Remove Group", fontSize = 9.sp, color = BearRed) }
                             }
                             visible.forEach { c ->
-                                val spec = TelemetryFieldCatalog.find(c.fieldId)
-                                val valText = when (c.fieldType) {
-                                    FieldValueType.NUMBER -> c.numericValue?.let { String.format(Locale.US, "%.3f", it) } ?: "—"
-                                    FieldValueType.ENUM -> c.enumValue ?: "—"
-                                    FieldValueType.BOOLEAN -> c.booleanValue?.toString() ?: "—"
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Checkbox(checked = c.enabled, onCheckedChange = { viewModel.toggleCondition(grp.id, c.id) })
-                                    Text("${spec?.label ?: c.fieldId} = $valText", color = if (c.enabled) TextPri else TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                                }
+                                InlineConditionEditor(
+                                    condition = c,
+                                    rawError = state.rawConditionErrors[c.id],
+                                    onToggleEnabled = { viewModel.toggleCondition(grp.id, c.id) },
+                                    onUpdate = { transform -> viewModel.updateCondition(grp.id, c.id, transform) },
+                                    onRawError = { err -> viewModel.setConditionRawError(c.id, err) },
+                                    onRemove = { viewModel.removeCondition(grp.id, c.id) },
+                                    compactWhenDisabled = true
+                                )
                             }
                         }
                     }

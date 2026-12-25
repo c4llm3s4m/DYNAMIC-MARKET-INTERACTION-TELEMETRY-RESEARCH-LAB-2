@@ -74,6 +74,7 @@ data class RuleStudioUiState(
     ),
     val jsonDraftText: String = "",
     val validationErrors: List<String> = emptyList(),
+    val rawConditionErrors: Map<String, String> = emptyMap(),
     val selectedTrajectoryEvent: RecordedObservationEvent? = null,
     val isBusy: Boolean = false,
     val notice: String? = null,
@@ -103,8 +104,31 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setEditorMode(mode: RuleEditorMode) {
         _uiState.update { state ->
-            val jsonText = if (mode == RuleEditorMode.JSON_EDITOR) RuleJsonCodec.encode(state.draftRule) else state.jsonDraftText
-            state.copy(editorMode = mode, jsonDraftText = jsonText, validationErrors = emptyList())
+            when {
+                mode == RuleEditorMode.JSON_EDITOR && state.editorMode != RuleEditorMode.JSON_EDITOR -> {
+                    state.copy(
+                        editorMode = mode,
+                        jsonDraftText = RuleJsonCodec.encode(state.draftRule),
+                        validationErrors = emptyList()
+                    )
+                }
+                state.editorMode == RuleEditorMode.JSON_EDITOR && mode != RuleEditorMode.JSON_EDITOR && state.jsonDraftText.isNotBlank() -> {
+                    val decoded = RuleJsonCodec.decode(state.jsonDraftText)
+                    if (decoded.isSuccess) {
+                        state.copy(
+                            editorMode = mode,
+                            draftRule = decoded.getOrThrow(),
+                            validationErrors = emptyList(),
+                            rawConditionErrors = emptyMap()
+                        )
+                    } else {
+                        state.copy(
+                            validationErrors = listOf("Fix JSON syntax before switching back: ${decoded.exceptionOrNull()?.message}")
+                        )
+                    }
+                }
+                else -> state.copy(editorMode = mode, validationErrors = emptyList())
+            }
         }
     }
 
@@ -254,15 +278,61 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun removeCondition(groupId: String, conditionId: String) {
+    fun addGroup(logic: RuleLogicOp = RuleLogicOp.AND) {
+        updateDraftRule { rule ->
+            val nextIdx = rule.groups.size + 1
+            var newId = "grp-$nextIdx"
+            val existingIds = rule.groups.map { it.id }.toSet()
+            var suffix = nextIdx
+            while (newId in existingIds) {
+                suffix++
+                newId = "grp-$suffix"
+            }
+            rule.copy(groups = rule.groups + RuleConditionGroup(id = newId, logic = logic))
+        }
+    }
+
+    fun setGroupLogic(groupId: String, logic: RuleLogicOp) {
         updateDraftRule { rule ->
             rule.copy(groups = rule.groups.map { g ->
-                if (g.id == groupId) g.copy(conditions = g.conditions.filterNot { it.id == conditionId }) else g
+                if (g.id == groupId) g.copy(logic = logic) else g
             })
         }
     }
 
-    fun addConditionFromCatalog(fieldId: String) {
+    fun updateCondition(groupId: String, conditionId: String, transform: (RuleCondition) -> RuleCondition) {
+        updateDraftRule { rule ->
+            rule.copy(groups = rule.groups.map { g ->
+                if (g.id == groupId) {
+                    g.copy(conditions = g.conditions.map { c ->
+                        if (c.id == conditionId) transform(c) else c
+                    })
+                } else g
+            })
+        }
+    }
+
+    fun setConditionRawError(conditionId: String, error: String?) {
+        _uiState.update { state ->
+            val next = if (error == null) state.rawConditionErrors - conditionId
+            else state.rawConditionErrors + (conditionId to error)
+            state.copy(rawConditionErrors = next)
+        }
+    }
+
+    fun removeCondition(groupId: String, conditionId: String) {
+        _uiState.update { state ->
+            state.copy(
+                draftRule = state.draftRule.copy(groups = state.draftRule.groups.map { g ->
+                    if (g.id == groupId) g.copy(conditions = g.conditions.filterNot { it.id == conditionId }) else g
+                }),
+                rawConditionErrors = state.rawConditionErrors - conditionId,
+                validationErrors = emptyList()
+            )
+        }
+    }
+
+    fun addConditionFromCatalog(fieldId: String, targetGroupId: String? = null) {
         val spec = TelemetryFieldCatalog.find(fieldId) ?: return
         val newCond = when (spec.type) {
             FieldValueType.NUMBER -> RuleCondition(
@@ -285,12 +355,13 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
         updateDraftRule { rule ->
-            val targetGroup = rule.groups.firstOrNull()
-            if (targetGroup == null) {
+            val targetId = targetGroupId?.takeIf { id -> rule.groups.any { it.id == id } }
+                ?: rule.groups.firstOrNull()?.id
+            if (targetId == null) {
                 rule.copy(groups = listOf(RuleConditionGroup(id = "grp-1", conditions = listOf(newCond))))
             } else {
-                rule.copy(groups = rule.groups.mapIndexed { idx, g ->
-                    if (idx == 0) g.copy(conditions = g.conditions + newCond) else g
+                rule.copy(groups = rule.groups.map { g ->
+                    if (g.id == targetId) g.copy(conditions = g.conditions + newCond) else g
                 })
             }
         }
@@ -306,8 +377,15 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun saveCurrentDraft(forceDisabled: Boolean = false) {
-        val draft = _uiState.value.draftRule
-        val toSave = if (forceDisabled) draft.copy(enabled = false) else draft
+        val state = _uiState.value
+        val activeRawErrors = state.rawConditionErrors.filterKeys { cid ->
+            state.draftRule.groups.any { g -> g.conditions.any { it.id == cid && it.enabled } }
+        }
+        if (activeRawErrors.isNotEmpty()) {
+            _uiState.update { it.copy(validationErrors = activeRawErrors.values.toList()) }
+            return
+        }
+        val toSave = if (forceDisabled) state.draftRule.copy(enabled = false) else state.draftRule
         saveRuleInternal(toSave)
     }
 

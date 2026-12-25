@@ -45,7 +45,8 @@ enum class ConditionOp {
     BETWEEN,
     APPROX_EQ,
     DELTA_GTE,
-    DELTA_LTE
+    DELTA_LTE,
+    IN
 }
 
 @Serializable
@@ -59,6 +60,7 @@ data class RuleCondition(
     val minValue: Double? = null,
     val maxValue: Double? = null,
     val enumValue: String? = null,
+    val enumValues: List<String> = emptyList(),
     val booleanValue: Boolean? = null,
     val lookbackScans: Int = 0
 )
