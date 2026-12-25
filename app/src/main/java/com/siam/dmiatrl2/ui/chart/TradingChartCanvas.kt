@@ -104,19 +104,30 @@ fun TradingChartCanvas(
     onPriceLevelTap: (Double, Int?) -> Unit,
     onCrosshairChanged: (Int?) -> Unit,
     onRequestOlderHistory: () -> Unit,
+    returnToLatestToken: Int = 0,
+    countdownText: String? = null,
+    onScrolledAwayChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
-    val priceAxisW = with(density) { 58.dp.toPx() }
+    val priceAxisW = with(density) { 64.dp.toPx() }
     val timeAxisH = with(density) { 20.dp.toPx() }
     var barWidthPx by remember { mutableFloatStateOf(with(density) { 7.dp.toPx() }) }
     var scrollRightOffsetBars by remember { mutableFloatStateOf(2f) } // bars of right padding
+
+    LaunchedEffect(returnToLatestToken) {
+        if (returnToLatestToken > 0) {
+            scrollRightOffsetBars = 2f
+            onScrolledAwayChanged(false)
+        }
+    }
 
     // Reset right edge slightly when switching to a brand new smaller series
     LaunchedEffect(candles.size) {
         if (candles.isNotEmpty() && -scrollRightOffsetBars > candles.size) {
             scrollRightOffsetBars = 2f
+            onScrolledAwayChanged(false)
         }
     }
 
@@ -152,6 +163,7 @@ fun TradingChartCanvas(
                     // moving the latest bar past plotW (negative scrollRightOffsetBars).
                     val minOffset = -(curCandles.size - 5).coerceAtLeast(2).toFloat()
                     scrollRightOffsetBars = (scrollRightOffsetBars - deltaBars).coerceIn(minOffset, 20f)
+                    onScrolledAwayChanged(scrollRightOffsetBars < -2.5f)
 
                     val plotW = (size.width - priceAxisW).coerceAtLeast(10f)
                     val visibleCount = (plotW / newBw).toInt()
@@ -366,6 +378,35 @@ fun TradingChartCanvas(
                         size = Size(bodyW, vh)
                     )
                 }
+            }
+        }
+
+        // Live Last-Price Horizontal Line + Right-Edge Price/Countdown Pill
+        val trailing = candles.lastOrNull()
+        if (trailing != null && trailing.close in minP..maxP) {
+            val lpY = yForPrice(trailing.close).coerceIn(mainTop, mainTop + mainH)
+            val lpColor = if (trailing.close >= trailing.open) ChartColors.Bull else ChartColors.Bear
+            drawLine(
+                color = lpColor.copy(alpha = 0.85f),
+                start = Offset(0f, lpY),
+                end = Offset(plotW, lpY),
+                strokeWidth = 1.5f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f))
+            )
+            val priceRes = textMeasurer.measure(formatPriceShort(trailing.close, pricePrecision), labelStyle)
+            val cdRes = countdownText?.takeIf { !trailing.isClosed && it.isNotBlank() }?.let {
+                textMeasurer.measure(it, labelStyle)
+            }
+            val pillH = priceRes.size.height + (cdRes?.size?.height ?: 0) + 6f
+            val pillTop = (lpY - pillH / 2f).coerceIn(mainTop, (mainTop + mainH - pillH).coerceAtLeast(mainTop))
+            drawRect(
+                color = lpColor,
+                topLeft = Offset(plotW + 1f, pillTop),
+                size = Size(priceAxisW - 2f, pillH)
+            )
+            drawText(priceRes, topLeft = Offset(plotW + 4f, pillTop + 3f))
+            if (cdRes != null) {
+                drawText(cdRes, topLeft = Offset(plotW + 4f, pillTop + 3f + priceRes.size.height))
             }
         }
 

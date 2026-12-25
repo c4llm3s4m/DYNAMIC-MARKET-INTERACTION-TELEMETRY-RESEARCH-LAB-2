@@ -1,0 +1,135 @@
+package com.siam.dmiatrl2.core.chart
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Deterministic JVM tests for Stage 5 live Binance Futures WebSocket kline streaming:
+ * - JSON frame parsing (forming x=false vs closed x=true, takerBuyBaseVolume "V", non-finite rejection)
+ * - Upsert semantics (same openTimeMs updates, newer appends & closes prior, older stale ignored)
+ * - Backoff bounds (1s..30s ±20% jitter) & countdown formatting
+ * - Stale-socket / IDLE callback guard
+ */
+class LiveKlineStreamTest {
+
+    private fun frame(
+        openTime: Long = 1_735_200_000_000L,
+        closeTime: Long = 1_735_200_059_999L,
+        o: String = "50000.0",
+        h: String = "50120.5",
+        l: String = "49980.0",
+        c: String = "50100.0",
+        v: String = "125.4",
+        takerBuyV: String? = "72.8",
+        closed: Boolean = false
+    ): String {
+        val vField = if (takerBuyV != null) ""","V":"$takerBuyV"""" else ""
+        return """{"e":"kline","E":1735200030000,"s":"BTCUSDT","k":{"t":$openTime,"T":$closeTime,"s":"BTCUSDT","i":"1m","o":"$o","c":"$c","h":"$h","l":"$l","v":"$v","x":$closed$vField}}"""
+    }
+
+    @Test
+    fun parseKlineEvent_handlesFormingClosedMissingTakerBuyAndNonFinite() {
+        val forming = BinanceKlineWsParser.parseKlineEvent(frame(closed = false, takerBuyV = "72.8"))
+        assertNotNull(forming)
+        assertFalse(forming!!.isClosed)
+        assertEquals(50100.0, forming.close, 1e-6)
+        assertEquals(72.8, forming.takerBuyBaseVolume!!, 1e-6)
+
+        val closed = BinanceKlineWsParser.parseKlineEvent(frame(closed = true, takerBuyV = null))
+        assertNotNull(closed)
+        assertTrue(closed!!.isClosed)
+        assertNull("Missing V must stay null, never 0.0", closed.takerBuyBaseVolume)
+
+        // Non-finite, negative volume, invalid JSON must be rejected safely
+        assertNull(BinanceKlineWsParser.parseKlineEvent(frame(c = "NaN")))
+        assertNull(BinanceKlineWsParser.parseKlineEvent(frame(h = "Infinity")))
+        assertNull(BinanceKlineWsParser.parseKlineEvent(frame(v = "-10.0")))
+        assertNull(BinanceKlineWsParser.parseKlineEvent("""{"result":null,"id":1}"""))
+        assertNull(BinanceKlineWsParser.parseKlineEvent("not-json"))
+    }
+
+    @Test
+    fun upsertLiveCandle_updatesTrailing_appendsNew_ignoresStaleAndNeverDowngradesClosed() {
+        val b1Open = 1_735_200_000_000L
+        val b2Open = 1_735_200_060_000L
+        val b1Forming = OhlcvCandle(b1Open, b1Open + 59_999L, 100.0, 102.0, 99.0, 101.0, 10.0, isClosed = false, takerBuyBaseVolume = 6.0)
+        val b1Tick = b1Forming.copy(high = 104.0, close = 103.5, volume = 15.0, takerBuyBaseVolume = 9.5)
+        val b1Closed = b1Tick.copy(close = 103.0, isClosed = true)
+        val b2Forming = OhlcvCandle(b2Open, b2Open + 59_999L, 103.0, 105.0, 102.5, 104.0, 5.0, isClosed = false)
+        val staleOld = OhlcvCandle(b1Open - 60_000L, b1Open - 1L, 95.0, 96.0, 94.0, 95.5, 8.0, isClosed = true)
+
+        var list = BinanceKlineWsParser.upsertLiveCandle(emptyList(), b1Forming)
+        assertEquals(1, list.size)
+
+        // Same openTimeMs updates trailing bar in place
+        list = BinanceKlineWsParser.upsertLiveCandle(list, b1Tick)
+        assertEquals(1, list.size)
+        assertEquals(104.0, list[0].high, 1e-6)
+        assertEquals(9.5, list[0].takerBuyBaseVolume!!, 1e-6)
+
+        // Closing bar finalizes it
+        list = BinanceKlineWsParser.upsertLiveCandle(list, b1Closed)
+        assertTrue(list[0].isClosed)
+
+        // Forming tick for an already-closed bar must NOT downgrade it
+        val noDowngrade = BinanceKlineWsParser.upsertLiveCandle(list, b1Forming)
+        assertTrue(noDowngrade[0].isClosed)
+        assertEquals(103.0, noDowngrade[0].close, 1e-6)
+
+        // Stale older openTimeMs ignored
+        assertEquals(1, BinanceKlineWsParser.upsertLiveCandle(list, staleOld).size)
+
+        // Strictly newer openTimeMs appends without duplicating
+        list = BinanceKlineWsParser.upsertLiveCandle(list, b2Forming)
+        assertEquals(2, list.size)
+        assertEquals(b2Open, list.last().openTimeMs)
+        assertFalse(list.last().isClosed)
+    }
+
+    @Test
+    fun backoffBoundsAndCountdownFormatting() {
+        // Attempt 1: 1s ±20% -> [800ms, 1200ms]
+        assertEquals(800L, BinanceKlineWsParser.computeBackoffDelayMs(1, randomFactor = 0.0))
+        assertEquals(1_000L, BinanceKlineWsParser.computeBackoffDelayMs(1, randomFactor = 0.5))
+        assertEquals(1_200L, BinanceKlineWsParser.computeBackoffDelayMs(1, randomFactor = 1.0))
+
+        // High attempt capped at 30s ±20% -> [24000ms, 36000ms]
+        assertEquals(24_000L, BinanceKlineWsParser.computeBackoffDelayMs(10, randomFactor = 0.0))
+        assertEquals(30_000L, BinanceKlineWsParser.computeBackoffDelayMs(10, randomFactor = 0.5))
+        assertEquals(36_000L, BinanceKlineWsParser.computeBackoffDelayMs(10, randomFactor = 1.0))
+
+        assertEquals("00:00", BinanceKlineWsParser.formatCountdown(-500L))
+        assertEquals("00:45", BinanceKlineWsParser.formatCountdown(45_000L))
+        assertEquals("04:59", BinanceKlineWsParser.formatCountdown(299_000L))
+        assertEquals("01:05:09", BinanceKlineWsParser.formatCountdown(3_909_000L))
+        assertEquals("wss://fstream.binance.com/ws/btcusdt@kline_1m", BinanceKlineWsParser.streamUrl("BTCUSDT", ChartTimeframe.M1))
+    }
+
+    @Test
+    fun staleSocketGuard_rejectsNullAndIdleCallbacks() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val manager = BinanceKlineWebSocketManager(
+                scope = scope,
+                onStateChanged = {},
+                onKlineUpdate = { _, _, _ -> }
+            )
+            assertEquals(LiveStreamState.IDLE, manager.streamState())
+            assertFalse("Null socket must never be accepted", manager.isCallbackValid(null))
+            assertFalse("Arbitrary stale socket must be rejected while IDLE", manager.isCallbackValid(Any()))
+            manager.pause()
+            assertFalse(manager.isCallbackValid(Any()))
+            assertEquals(LiveStreamState.IDLE, manager.streamState())
+        } finally {
+            scope.cancel()
+        }
+    }
+}

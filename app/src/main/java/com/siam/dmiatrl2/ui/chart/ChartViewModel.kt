@@ -6,8 +6,11 @@ import android.net.NetworkCapabilities
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.siam.dmiatrl2.core.chart.BinanceFuturesClient
+import com.siam.dmiatrl2.core.chart.BinanceKlineWebSocketManager
+import com.siam.dmiatrl2.core.chart.BinanceKlineWsParser
 import com.siam.dmiatrl2.core.chart.BinanceOiPaginator
 import com.siam.dmiatrl2.core.chart.CandleWindowMerger
+import com.siam.dmiatrl2.core.chart.LiveStreamState
 import com.siam.dmiatrl2.core.chart.ChartObservationRecord
 import com.siam.dmiatrl2.core.chart.ChartSelection
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
@@ -75,6 +78,9 @@ data class ChartUiState(
     val tsiSeries: TsiSeriesResult? = null,
     val ritSeries: RawIntensitySeriesResult? = null,
     val oiCoverage: OiCoverageState = OiCoverageState(),
+    val liveStreamState: LiveStreamState = LiveStreamState.IDLE,
+    val lastTickAtMs: Long? = null,
+    val returnToLatestToken: Int = 0,
     val snapshotCheckNote: String? = null,
     val localSnapshot: TelemetrySnapshot? = null,
     val matchedLocalSnapshot: TelemetrySnapshot? = null,
@@ -96,6 +102,21 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Optional lookup into Rule Studio's live `LocalMarketScheduler` snapshot cache. */
     var externalLocalSnapshotProvider: ((String, ChartTimeframe) -> TelemetrySnapshot?)? = null
+    /** Optional notification fired whenever the live WebSocket finalizes a closed bar (`x = true`). */
+    var onLiveCandleClosed: ((String, ChartTimeframe, OhlcvCandle) -> Unit)? = null
+
+    private val wsManager = BinanceKlineWebSocketManager(
+        scope = viewModelScope,
+        onStateChanged = { next ->
+            _uiState.update { it.copy(liveStreamState = next) }
+        },
+        onKlineUpdate = { sym, tf, candle ->
+            handleLiveKlineUpdate(sym, tf, candle)
+        },
+        onGapFillNeeded = { sym, tf ->
+            gapFillFromRest(sym, tf)
+        }
+    )
 
     private val memoryCandles = LinkedHashMap<String, List<OhlcvCandle>>()
     private var loadJob: Job? = null
@@ -157,6 +178,68 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refresh() {
         loadMarket(_uiState.value.symbol, _uiState.value.timeframe)
+    }
+
+    fun requestReturnToLatest() {
+        _uiState.update { it.copy(returnToLatestToken = it.returnToLatestToken + 1) }
+    }
+
+    fun onForegroundResume() {
+        if (isNetworkConnected()) {
+            wsManager.resume()
+        }
+    }
+
+    fun onBackgroundPause() {
+        wsManager.pause()
+    }
+
+    /**
+     * Handles incoming Binance USD-M Futures `@kline_{interval}` ticks:
+     * - Forming (`x = false`): upserts trailing bar in memory ONLY (zero SQLite writes!).
+     * - Closed (`x = true`): persists to SQLite, recomputes indicators, notifies listeners.
+     * - NEVER overwrites or shifts user `selection`, `crosshairIndex`, or `pendingRangeStart`.
+     */
+    private fun handleLiveKlineUpdate(symbol: String, timeframe: ChartTimeframe, candle: OhlcvCandle) {
+        val state = _uiState.value
+        if (state.symbol != symbol || state.timeframe != timeframe) return
+        val key = "$symbol|${timeframe.apiValue}"
+        val updated = BinanceKlineWsParser.upsertLiveCandle(state.window.allAscending(), candle)
+        if (updated === state.window.allAscending()) return
+
+        memoryCandles[key] = updated
+        val merged = CandleWindowMerger.merge(emptyList(), updated, timeframe)
+        _uiState.update {
+            it.copy(
+                window = merged,
+                lastTickAtMs = System.currentTimeMillis()
+            )
+        }
+        if (candle.isClosed) {
+            viewModelScope.launch {
+                store.upsertCandles(symbol, timeframe, listOf(candle))
+            }
+            recomputeIndicators()
+            onLiveCandleClosed?.invoke(symbol, timeframe, candle)
+        }
+    }
+
+    /** REST gap-fill triggered on foreground resume or reconnect so missed candles are never skipped. */
+    private fun gapFillFromRest(symbol: String, timeframe: ChartTimeframe) {
+        viewModelScope.launch {
+            if (!isNetworkConnected()) return@launch
+            runCatching {
+                api.fetchKlines(symbol, timeframe, limit = 100)
+            }.onSuccess { fetched ->
+                val cur = _uiState.value
+                if (cur.symbol != symbol || cur.timeframe != timeframe || fetched.isEmpty()) return@onSuccess
+                store.upsertCandles(symbol, timeframe, fetched)
+                val merged = CandleWindowMerger.merge(cur.window.allAscending(), fetched, timeframe)
+                memoryCandles["$symbol|${timeframe.apiValue}"] = merged.allAscending()
+                _uiState.update { it.copy(window = merged) }
+                recomputeIndicators()
+            }
+        }
     }
 
     /** Matches only an exact fresh `DMIATRL2_LOCAL_ENGINE` bar — never substitutes for older candles. */
@@ -627,6 +710,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(window = merged, isLoading = false, errorMessage = null) }
                     recomputeIndicators()
                     loadOiHistory(symbol, timeframe, merged)
+                    wsManager.subscribe(symbol, timeframe)
                 } else {
                     _uiState.update { it.copy(isLoading = false, errorMessage = "No candles returned for $symbol") }
                 }
@@ -793,6 +877,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        wsManager.shutdown()
         loadJob?.cancel()
         olderJob?.cancel()
         oiJob?.cancel()

@@ -1,0 +1,338 @@
+package com.siam.dmiatrl2.core.chart
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.random.Random
+
+enum class LiveStreamState(val label: String) {
+    IDLE("Idle"),
+    CONNECTING("Connecting"),
+    LIVE("Live"),
+    RECONNECTING("Reconnecting"),
+    OFFLINE("Offline")
+}
+
+/**
+ * Pure-Kotlin Binance Futures `@kline_{interval}` parser, upsert helper, backoff math,
+ * and countdown formatter. Zero Android imports for deterministic JVM unit testing.
+ */
+object BinanceKlineWsParser {
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    const val BASE_BACKOFF_MS = 1_000L
+    const val MAX_BACKOFF_MS = 30_000L
+    const val JITTER_FRACTION = 0.20
+
+    /** Parses a Binance USD-M Futures kline WebSocket JSON frame into an [OhlcvCandle]. */
+    fun parseKlineEvent(rawJson: String): OhlcvCandle? {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val k = runCatching { root["k"]?.jsonObject }.getOrNull() ?: return null
+
+        val openTime = k["t"]?.jsonPrimitive?.longOrNull ?: return null
+        val closeTime = k["T"]?.jsonPrimitive?.longOrNull ?: return null
+        val open = k["o"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return null
+        val high = k["h"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return null
+        val low = k["l"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return null
+        val close = k["c"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return null
+        val volume = k["v"]?.jsonPrimitive?.content?.toDoubleOrNull() ?: return null
+        val isClosed = k["x"]?.jsonPrimitive?.booleanOrNull ?: return null
+
+        val takerBuyBase = k["V"]?.jsonPrimitive?.content?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it >= 0.0 }
+
+        val candle = OhlcvCandle(
+            openTimeMs = openTime,
+            closeTimeMs = closeTime,
+            open = open,
+            high = high,
+            low = low,
+            close = close,
+            volume = volume,
+            isClosed = isClosed,
+            takerBuyBaseVolume = takerBuyBase
+        )
+        return candle.takeIf { it.isValid() }
+    }
+
+    /**
+     * Strict trailing-bar upsert semantics:
+     * - Same `openTimeMs`: updates trailing bar (never downgrades closed -> forming).
+     * - Strictly newer `openTimeMs`: promotes previous trailing bar to closed and appends.
+     * - Strictly older `openTimeMs`: ignores stale out-of-order tick.
+     */
+    fun upsertLiveCandle(existing: List<OhlcvCandle>, incoming: OhlcvCandle): List<OhlcvCandle> {
+        if (!incoming.isValid()) return existing
+        if (existing.isEmpty()) return listOf(incoming)
+        val last = existing.last()
+        return when {
+            incoming.openTimeMs == last.openTimeMs -> {
+                if (last.isClosed && !incoming.isClosed) existing
+                else existing.dropLast(1) + incoming
+            }
+            incoming.openTimeMs > last.openTimeMs -> {
+                val finalizedPrev = if (!last.isClosed) last.copy(isClosed = true) else last
+                existing.dropLast(1) + finalizedPrev + incoming
+            }
+            else -> existing // ignore stale out-of-order tick
+        }
+    }
+
+    /**
+     * Exponential backoff: 1s base up to 30s max with ±20% jitter.
+     * @param randomFactor value in `[0.0, 1.0]` mapped to `[-20%, +20%]`.
+     */
+    fun computeBackoffDelayMs(attempt: Int, randomFactor: Double = Random.nextDouble()): Long {
+        val safeAttempt = attempt.coerceAtLeast(1)
+        val exp = (BASE_BACKOFF_MS.toDouble() * 2.0.pow((safeAttempt - 1).coerceAtMost(6))).toLong()
+        val capped = min(exp, MAX_BACKOFF_MS)
+        val r = randomFactor.coerceIn(0.0, 1.0)
+        val jitterMultiplier = 1.0 + ((r * 2.0 - 1.0) * JITTER_FRACTION)
+        return (capped * jitterMultiplier).toLong().coerceAtLeast(500L)
+    }
+
+    /** Formats remaining time until bar close as `mm:ss` or `hh:mm:ss`. */
+    fun formatCountdown(remainingMs: Long): String {
+        val totalSec = (remainingMs.coerceAtLeast(0L) / 1_000L)
+        val hours = totalSec / 3_600L
+        val mins = (totalSec % 3_600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        }
+    }
+
+    fun streamUrl(symbol: String, timeframe: ChartTimeframe): String =
+        "wss://fstream.binance.com/ws/${symbol.trim().lowercase(Locale.US)}@kline_${timeframe.apiValue}"
+}
+
+/**
+ * Lifecycle-aware OkHttp WebSocket manager for Binance USD-M Futures live kline streams.
+ *
+ * Reliability invariants:
+ * - Every callback guards against stale socket instances (`ws !== activeSocket`) and `IDLE` state.
+ * - `attemptCount` resets to `0` ONLY after receiving a valid parsed kline tick (or server ACK).
+ * - 5-second watchdog forces reconnect if no tick arrives for >30s or uptime approaches 23h 50m.
+ * - Clean pause/disconnect on background and reconnect + REST gap-fill signal on resume.
+ */
+class BinanceKlineWebSocketManager(
+    private val scope: CoroutineScope,
+    private val onStateChanged: (LiveStreamState) -> Unit,
+    private val onKlineUpdate: (symbol: String, timeframe: ChartTimeframe, candle: OhlcvCandle) -> Unit,
+    private val onGapFillNeeded: (symbol: String, timeframe: ChartTimeframe) -> Unit = { _, _ -> },
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .pingInterval(20, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS) // required for long-lived WebSocket
+        .build()
+) {
+    @Volatile
+    private var activeSocket: WebSocket? = null
+    @Volatile
+    private var activeSymbol: String? = null
+    @Volatile
+    private var activeTimeframe: ChartTimeframe? = null
+    @Volatile
+    private var currentState: LiveStreamState = LiveStreamState.IDLE
+
+    private val isStopped = AtomicBoolean(true)
+    private val attemptCount = AtomicInteger(0)
+    private val connectedAtMs = AtomicLong(0L)
+    private val lastTickAtMs = AtomicLong(0L)
+
+    private var reconnectJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var hasEverPausedAfterSubscribe = false
+
+    fun streamState(): LiveStreamState = currentState
+
+    @Synchronized
+    fun subscribe(symbol: String, timeframe: ChartTimeframe) {
+        val cleanSym = symbol.trim().uppercase(Locale.US)
+        if (!isStopped.get() && activeSymbol == cleanSym && activeTimeframe == timeframe && activeSocket != null) {
+            return
+        }
+        closeActiveSocketSilently()
+        reconnectJob?.cancel()
+        activeSymbol = cleanSym
+        activeTimeframe = timeframe
+        isStopped.set(false)
+        attemptCount.set(0)
+        hasEverPausedAfterSubscribe = false
+        emitState(LiveStreamState.CONNECTING)
+        connectInternal(cleanSym, timeframe)
+        ensureWatchdogRunning()
+    }
+
+    /** Clean foreground-exit pause; cancels watchdog and reconnect without resetting target market. */
+    @Synchronized
+    fun pause() {
+        if (isStopped.get()) return
+        isStopped.set(true)
+        hasEverPausedAfterSubscribe = activeSymbol != null && activeTimeframe != null
+        reconnectJob?.cancel()
+        watchdogJob?.cancel()
+        closeActiveSocketSilently()
+        emitState(LiveStreamState.IDLE)
+    }
+
+    /** Resumes the previously subscribed stream and triggers an immediate REST gap-fill. */
+    @Synchronized
+    fun resume() {
+        val sym = activeSymbol ?: return
+        val tf = activeTimeframe ?: return
+        if (!isStopped.get() && activeSocket != null) return
+        val needGapFill = hasEverPausedAfterSubscribe
+        hasEverPausedAfterSubscribe = false
+        isStopped.set(false)
+        attemptCount.set(0)
+        emitState(LiveStreamState.CONNECTING)
+        if (needGapFill) {
+            onGapFillNeeded(sym, tf)
+        }
+        connectInternal(sym, tf)
+        ensureWatchdogRunning()
+    }
+
+    @Synchronized
+    fun shutdown() {
+        isStopped.set(true)
+        reconnectJob?.cancel()
+        watchdogJob?.cancel()
+        closeActiveSocketSilently()
+        activeSymbol = null
+        activeTimeframe = null
+        emitState(LiveStreamState.IDLE)
+    }
+
+    /** Exposed for deterministic JVM verification of the stale-socket callback guard. */
+    @Synchronized
+    internal fun isCallbackValid(socketRef: Any?): Boolean =
+        !isStopped.get() && socketRef !== null && socketRef === activeSocket
+
+    @Synchronized
+    private fun connectInternal(symbol: String, timeframe: ChartTimeframe) {
+        val url = BinanceKlineWsParser.streamUrl(symbol, timeframe)
+        val req = Request.Builder().url(url).build()
+        val now = clockMs()
+        connectedAtMs.set(now)
+        lastTickAtMs.set(now)
+
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (!isCallbackValid(webSocket)) {
+                    webSocket.close(1000, "stale")
+                    return
+                }
+                connectedAtMs.set(clockMs())
+                lastTickAtMs.set(clockMs())
+                emitState(LiveStreamState.LIVE)
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (!isCallbackValid(webSocket)) return
+                val candle = BinanceKlineWsParser.parseKlineEvent(text)
+                if (candle != null) {
+                    attemptCount.set(0)
+                    lastTickAtMs.set(clockMs())
+                    if (currentState != LiveStreamState.LIVE) {
+                        emitState(LiveStreamState.LIVE)
+                    }
+                    onKlineUpdate(symbol, timeframe, candle)
+                } else if (text.contains("\"result\":null")) {
+                    // Valid server ACK resets backoff counter
+                    attemptCount.set(0)
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!isCallbackValid(webSocket)) return
+                scheduleReconnect(symbol, timeframe)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!isCallbackValid(webSocket)) return
+                scheduleReconnect(symbol, timeframe)
+            }
+        }
+        activeSocket = client.newWebSocket(req, listener)
+    }
+
+    @Synchronized
+    private fun scheduleReconnect(symbol: String, timeframe: ChartTimeframe) {
+        if (isStopped.get() || activeSymbol != symbol || activeTimeframe != timeframe) return
+        closeActiveSocketSilently()
+        val nextAttempt = attemptCount.incrementAndGet()
+        val waitMs = BinanceKlineWsParser.computeBackoffDelayMs(nextAttempt)
+        emitState(if (nextAttempt >= 4) LiveStreamState.OFFLINE else LiveStreamState.RECONNECTING)
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch(Dispatchers.IO) {
+            delay(waitMs)
+            if (isStopped.get() || activeSymbol != symbol || activeTimeframe != timeframe) return@launch
+            onGapFillNeeded(symbol, timeframe)
+            connectInternal(symbol, timeframe)
+        }
+    }
+
+    private fun ensureWatchdogRunning() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = scope.launch(Dispatchers.IO) {
+            while (isActive && !isStopped.get()) {
+                delay(WATCHDOG_INTERVAL_MS)
+                if (isStopped.get()) break
+                val sym = activeSymbol ?: continue
+                val tf = activeTimeframe ?: continue
+                val now = clockMs()
+                val silentMs = now - lastTickAtMs.get()
+                val uptimeMs = now - connectedAtMs.get()
+                if (activeSocket != null && (silentMs > STALE_TICK_TIMEOUT_MS || uptimeMs >= MAX_SESSION_UPTIME_MS)) {
+                    scheduleReconnect(sym, tf)
+                }
+            }
+        }
+    }
+
+    private fun closeActiveSocketSilently() {
+        val old = activeSocket
+        activeSocket = null
+        runCatching { old?.close(1000, "switch") }
+    }
+
+    private fun emitState(next: LiveStreamState) {
+        currentState = next
+        onStateChanged(next)
+    }
+
+    companion object {
+        const val WATCHDOG_INTERVAL_MS = 5_000L
+        const val STALE_TICK_TIMEOUT_MS = 30_000L
+        const val MAX_SESSION_UPTIME_MS = (23L * 60L + 50L) * 60_000L // 23h 50m (before Binance 24h drop)
+    }
+}

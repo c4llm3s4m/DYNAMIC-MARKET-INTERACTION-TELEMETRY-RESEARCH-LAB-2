@@ -43,7 +43,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,11 +57,17 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.siam.dmiatrl2.core.chart.BinanceKlineWsParser
 import com.siam.dmiatrl2.core.chart.ChartSelection
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.chart.LiveStreamState
 import com.siam.dmiatrl2.core.harvester.SchedulerState
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
+import kotlinx.coroutines.delay
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -86,9 +95,33 @@ fun ChartScreen(
     onOpenRuleStudio: (seedSnapshot: TelemetrySnapshot?, seedSymbol: String?, seedTf: ChartTimeframe?) -> Unit = { _, _, _ -> }
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
     var showSymbolDialog by remember { mutableStateOf(false) }
+    var isScrolledAway by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val obs = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.onForegroundResume()
+                Lifecycle.Event.ON_STOP -> viewModel.onBackgroundPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1_000L)
+        }
+    }
 
     val candles = state.window.allAscending()
+    val trailingCloseMs = candles.lastOrNull()?.takeIf { !it.isClosed }?.closeTimeMs
+    val countdownText = trailingCloseMs?.let { BinanceKlineWsParser.formatCountdown(it - nowMs) }
     val readoutIdx = state.crosshairIndex ?: candles.lastIndex.takeIf { it >= 0 }
     val readoutCandle = readoutIdx?.let { candles.getOrNull(it) }
     val utcFmt = remember {
@@ -155,15 +188,34 @@ fun ChartScreen(
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                 )
             }
+            val wsColor = when (state.liveStreamState) {
+                LiveStreamState.LIVE -> BullGreen
+                LiveStreamState.CONNECTING, LiveStreamState.RECONNECTING -> WarnAmber
+                LiveStreamState.OFFLINE -> BearRed
+                LiveStreamState.IDLE -> TextSec
+            }
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = wsColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, wsColor.copy(alpha = 0.45f))
+            ) {
+                Text(
+                    text = "● ${state.liveStreamState.label}",
+                    color = wsColor,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                )
+            }
             val localColor = when {
                 schedulerState.isScanningNow -> WarnAmber
                 schedulerState.isRunning || schedulerState.latestSnapshots.isNotEmpty() -> BullGreen
                 else -> TextSec
             }
             val localLabel = when {
-                schedulerState.isScanningNow -> "Local: Scanning"
-                schedulerState.isRunning -> "Local: ${schedulerState.latestSnapshots.size} rows"
-                schedulerState.latestSnapshots.isNotEmpty() -> "Local: ${schedulerState.latestSnapshots.size} rows"
+                schedulerState.isScanningNow -> "Local: Scan"
+                schedulerState.isRunning -> "Local: ${schedulerState.latestSnapshots.size}"
+                schedulerState.latestSnapshots.isNotEmpty() -> "Local: ${schedulerState.latestSnapshots.size}"
                 else -> "Local: Idle"
             }
             Surface(
@@ -175,9 +227,9 @@ fun ChartScreen(
                 Text(
                     text = localLabel,
                     color = localColor,
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
                 )
             }
             IconButton(onClick = { viewModel.refresh() }, modifier = Modifier.size(30.dp)) {
@@ -260,8 +312,30 @@ fun ChartScreen(
                 onCandleTap = viewModel::onCandleTapped,
                 onPriceLevelTap = viewModel::onPriceLevelTapped,
                 onCrosshairChanged = viewModel::updateCrosshairIndex,
-                onRequestOlderHistory = viewModel::loadOlderHistory
+                onRequestOlderHistory = viewModel::loadOlderHistory,
+                returnToLatestToken = state.returnToLatestToken,
+                countdownText = countdownText,
+                onScrolledAwayChanged = { isScrolledAway = it }
             )
+            if (isScrolledAway) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = PanelDark.copy(alpha = 0.92f),
+                    border = BorderStroke(1.dp, AccentCyan),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 70.dp, bottom = 26.dp)
+                        .clickable { viewModel.requestReturnToLatest() }
+                ) {
+                    Text(
+                        text = "Latest →",
+                        color = AccentCyan,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
         }
 
         HorizontalDivider(color = BorderDark)
