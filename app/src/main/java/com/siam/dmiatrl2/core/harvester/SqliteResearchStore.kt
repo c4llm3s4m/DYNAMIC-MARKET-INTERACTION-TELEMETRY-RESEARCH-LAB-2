@@ -316,6 +316,24 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         removed
     }
 
+    /**
+     * Startup recovery: marks any leftover `COLLECTING` trajectories and `PENDING` outcomes
+     * from a prior process kill as `INTERRUPTED` without altering existing `PRE`/`TRIGGER` points.
+     */
+    suspend fun recoverInterruptedSessions(): Int = withContext(Dispatchers.IO) {
+        val allEvents = loadEvents(limit = 500)
+        val recoveredEvents = StartupRecoveryHelper.recoverInterruptedEvents(allEvents)
+        if (recoveredEvents.isNotEmpty()) {
+            upsertEvents(recoveredEvents)
+        }
+        val allOutcomes = loadOutcomes(limit = 500)
+        val recoveredOutcomes = StartupRecoveryHelper.recoverInterruptedOutcomes(allOutcomes)
+        if (recoveredOutcomes.isNotEmpty()) {
+            upsertOutcomes(recoveredOutcomes)
+        }
+        recoveredEvents.size + recoveredOutcomes.size
+    }
+
     fun dbSizeBytes(): Long {
         val f = appContext.getDatabasePath(DB_NAME)
         return if (f.exists()) f.length() else 0L

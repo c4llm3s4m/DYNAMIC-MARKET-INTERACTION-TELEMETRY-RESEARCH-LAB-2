@@ -76,10 +76,14 @@ class LocalMlHarvestStore(
         "CONFIRMED_STAGE", "BEAR_SUB_STAGE", "OI_REGIME", "OI_20B_REGIME",
         "FLOW_REGIME", "CONSENSUS", "INTENT", "TRADEABILITY_TIER"
     )
-    private val headerCols = listOf(
+    val headerCols = listOf(
         "observationId", "symbol", "timeframe", "barOpenTimeMs", "barCloseTimeMs",
         "capturedAtMs", "captureLagMs", "provenance", "availability", "schemaVersion"
     ) + numKeys + enumKeys + listOf("missingFields")
+
+    companion object {
+        const val ARCHIVE_SCHEMA_TAG = "dmiatrl2_harvest_v4_compact"
+    }
 
     private fun ensureDir() {
         if (!archiveDir.exists()) archiveDir.mkdirs()

@@ -4,47 +4,25 @@ import kotlinx.serialization.Serializable
 
 /**
  * Mandatory provenance tag attached to every observation persisted or rendered in DMIATRL2.
- * Missing Scanner telemetry must NEVER be fabricated from OHLCV or chart indicators.
+ * Missing telemetry must NEVER be fabricated from OHLCV or chart indicators.
+ *
+ * Note: [SCANNER_IPC_LIVE] is retained solely for backward-compatible deserialization of
+ * historical SQLite rows captured prior to Stage 4 (live IPC retired in Stage 4).
  */
 @Serializable
 enum class ObservationProvenance(val label: String) {
-    /** Live or recent observation fetched via PerpRadarScanner `TelemetryProvider` IPC. */
-    SCANNER_IPC_LIVE("Scanner IPC Live"),
+    /** Historical observation fetched via PerpRadarScanner IPC prior to Stage 4 retirement. */
+    SCANNER_IPC_LIVE("Scanner Archive (Legacy IPC)"),
 
     /** Historical observation parsed from a header-validated Scanner ML Harvest CSV/ZIP archive. */
     SCANNER_IMPORTED_ARCHIVE("Scanner Archive"),
 
-    /** Chart OHLCV / pure indicator observation recorded without Scanner telemetry. */
+    /** Chart OHLCV / pure indicator observation recorded without V5 telemetry. */
     DMIATRL2_CHART_ONLY("Chart Only"),
 
     /** Telemetry computed locally by DMIATRL2's ported pure-Kotlin V5 engine pipeline. */
     DMIATRL2_LOCAL_ENGINE("Local Engine")
 }
-
-/**
- * Explicit health states for the PerpRadarScanner `TelemetryProvider` IPC link.
- */
-@Serializable
-enum class ProviderHealthState(val label: String) {
-    CONNECTED("Connected"),
-    STALE("Stale"),
-    NO_DATA("No Data"),
-    PERMISSION_DENIED("Permission Denied"),
-    NOT_INSTALLED("Not Installed"),
-    ERROR("Error")
-}
-
-/**
- * Result of checking or reading from PerpRadarScanner's `TelemetryProvider`.
- */
-@Serializable
-data class ProviderHealthStatus(
-    val state: ProviderHealthState,
-    val checkedAtMs: Long,
-    val latestTimestampMs: Long? = null,
-    val ageMs: Long? = null,
-    val detail: String = ""
-)
 
 /**
  * Availability classification for a single telemetry snapshot payload.
@@ -85,18 +63,4 @@ data class TelemetrySnapshot(
         fun computeCaptureLagMs(capturedAtMs: Long, barCloseTimeMs: Long): Long =
             (capturedAtMs - barCloseTimeMs).coerceAtLeast(0L)
     }
-}
-
-/**
- * Typed outcome wrapper for IPC reads so callers always handle health states explicitly.
- */
-sealed interface IpcReadResult<out T> {
-    data class Success<T>(
-        val data: T,
-        val health: ProviderHealthStatus
-    ) : IpcReadResult<T>
-
-    data class Unavailable(
-        val health: ProviderHealthStatus
-    ) : IpcReadResult<Nothing>
 }

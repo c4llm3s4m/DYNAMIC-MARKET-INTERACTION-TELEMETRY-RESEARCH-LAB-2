@@ -18,7 +18,6 @@ import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
 import com.siam.dmiatrl2.core.harvester.ResearchFilterState
 import com.siam.dmiatrl2.core.harvester.RestrictedExporter
-import com.siam.dmiatrl2.core.harvester.ScannerHarvesterMapper
 import com.siam.dmiatrl2.core.harvester.SchedulerState
 import com.siam.dmiatrl2.core.harvester.SqliteResearchStore
 import com.siam.dmiatrl2.core.harvester.StoragePolicyGuard
@@ -41,13 +40,7 @@ import com.siam.dmiatrl2.core.rules.RuleLogicOp
 import com.siam.dmiatrl2.core.rules.RuleValidator
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
 import com.siam.dmiatrl2.core.rules.TelemetryToRuleBuilder
-import com.siam.dmiatrl2.core.telemetry.AndroidScannerTelemetryClient
-import com.siam.dmiatrl2.core.telemetry.IpcReadResult
-import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
-import com.siam.dmiatrl2.core.telemetry.ProviderHealthStatus
 import com.siam.dmiatrl2.core.telemetry.StreamingMlHarvestImporter
-import com.siam.dmiatrl2.core.telemetry.TelemetryHealthDto
-import com.siam.dmiatrl2.core.telemetry.TelemetryQuery
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,8 +68,6 @@ enum class RuleEditorMode(val label: String) {
 data class RuleStudioUiState(
     val activeTab: StudioTab = StudioTab.RULES,
     val editorMode: RuleEditorMode = RuleEditorMode.LIST,
-    val ipcHealth: ProviderHealthStatus = ProviderHealthStatus(ProviderHealthState.NO_DATA, 0L, detail = "Not checked"),
-    val healthDto: TelemetryHealthDto? = null,
     val rules: List<ResearchRule> = emptyList(),
     val events: List<RecordedObservationEvent> = emptyList(),
     val outcomes: List<TrackedOutcome> = emptyList(),
@@ -104,7 +95,6 @@ data class RuleStudioUiState(
 )
 
 class RuleStudioViewModel(application: Application) : AndroidViewModel(application) {
-    private val ipcClient = AndroidScannerTelemetryClient(application)
     private val researchStore = SqliteResearchStore(application)
     private val importer = StreamingMlHarvestImporter()
     private val recordingConfig = BoundedRecordingConfig()
@@ -140,6 +130,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         viewModelScope.launch {
+            val recoveredCount = researchStore.recoverInterruptedSessions()
             val rules = researchStore.loadRules()
             val events = researchStore.loadEvents()
             val outcomes = researchStore.loadOutcomes()
@@ -157,7 +148,8 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     events = events,
                     outcomes = outcomes,
                     importedSnapshots = snaps,
-                    storageSummary = storage
+                    storageSummary = storage,
+                    notice = if (recoveredCount > 0) "Marked $recoveredCount interrupted session(s) from prior run." else it.notice
                 )
             }
         }
@@ -643,102 +635,6 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 seedMethod3FromSnapshot(snap)
             } else {
                 _uiState.update { it.copy(notice = "No trajectory or snapshot available for ${outcome.symbol} ${outcome.timeframe.label} — pull /trajectories first.") }
-            }
-        }
-    }
-
-    fun refreshIpcOverview() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true) }
-            val hRes = ipcClient.fetchHealth()
-            val healthStatus = when (hRes) {
-                is IpcReadResult.Success -> hRes.health
-                is IpcReadResult.Unavailable -> hRes.health
-            }
-            val healthDto = (hRes as? IpcReadResult.Success)?.data
-            val snapRes = ipcClient.fetchSnapshot(TelemetryQuery(limit = 40))
-            val liveSnaps = (snapRes as? IpcReadResult.Success)?.data?.rows?.map {
-                it.toTelemetrySnapshot(headerFingerprint = healthDto?.mlHarvestHeaderFingerprint)
-            }.orEmpty()
-            val evRes = ipcClient.fetchEvents(TelemetryQuery(limit = 50))
-            val mappedEvents = (evRes as? IpcReadResult.Success)?.data?.events?.map {
-                ScannerHarvesterMapper.mapEventDto(it)
-            }.orEmpty()
-            if (mappedEvents.isNotEmpty()) {
-                researchStore.upsertEvents(mappedEvents)
-            }
-            val outRes = ipcClient.fetchOutcomesCsv(TelemetryQuery(limit = 100))
-            val ipcOutcomes = (outRes as? IpcReadResult.Success)?.data?.let {
-                ScannerHarvesterMapper.parseOutcomesCsv(it)
-            }.orEmpty()
-            val localOutcomes = researchStore.loadOutcomes()
-            val persistedEvents = researchStore.loadEvents()
-            _uiState.update { st ->
-                val mergedSnaps = (st.scheduler.latestSnapshots + liveSnaps)
-                    .distinctBy { "${it.symbol}|${it.timeframe}|${it.provenance.name}" }
-                st.copy(
-                    ipcHealth = healthStatus,
-                    healthDto = healthDto,
-                    liveSnapshots = mergedSnaps,
-                    events = persistedEvents,
-                    outcomes = mergeOutcomes(localOutcomes, ipcOutcomes),
-                    isBusy = false
-                )
-            }
-        }
-    }
-
-    fun syncTrajectoriesFromIpc() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, notice = "Streaming /trajectories…") }
-            val res = ipcClient.openTrajectoriesStream(TelemetryQuery(limit = 30))
-            when (res) {
-                is IpcReadResult.Unavailable -> _uiState.update {
-                    it.copy(isBusy = false, notice = "/trajectories unavailable: ${res.health.detail}")
-                }
-                is IpcReadResult.Success -> {
-                    val parsed = withContext(Dispatchers.IO) {
-                        res.data.use { ScannerHarvesterMapper.parseTrajectoriesStream(it, maxEvents = 30) }
-                    }
-                    if (parsed.isNotEmpty()) researchStore.upsertEvents(parsed)
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            events = researchStore.loadEvents(),
-                            notice = "Imported ${parsed.size} trajectory window(s) from Scanner IPC."
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    fun syncMlHarvestFromIpc() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, notice = "Streaming /ml_harvest…") }
-            val res = ipcClient.openMlHarvestStream(TelemetryQuery(limit = 200))
-            when (res) {
-                is IpcReadResult.Unavailable -> _uiState.update {
-                    it.copy(isBusy = false, notice = "/ml_harvest unavailable: ${res.health.detail}")
-                }
-                is IpcReadResult.Success -> {
-                    val collected = ArrayList<TelemetrySnapshot>()
-                    val summary = withContext(Dispatchers.IO) {
-                        res.data.use { stream ->
-                            importer.importStream(stream, "ipc_ml_harvest.csv") { snap ->
-                                researchStore.upsertSnapshot(snap)
-                                collected.add(snap)
-                            }
-                        }
-                    }
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            importedSnapshots = researchStore.loadSnapshots(),
-                            notice = summary.error ?: "Streamed ${summary.rowsImported} ML Harvest v${summary.schemaVersion ?: 4} row(s) (skipped=${summary.rowsSkipped})."
-                        )
-                    }
-                }
             }
         }
     }

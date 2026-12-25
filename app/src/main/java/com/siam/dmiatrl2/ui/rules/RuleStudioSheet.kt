@@ -69,7 +69,7 @@ import com.siam.dmiatrl2.core.rules.RuleEvaluationRunReport
 import com.siam.dmiatrl2.core.rules.RuleLogicOp
 import com.siam.dmiatrl2.core.rules.TelemetryCategory
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
-import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
+import com.siam.dmiatrl2.core.harvester.LocalMlHarvestStore
 import java.util.Locale
 
 private val BgDark = Color(0xFF0D1117)
@@ -128,16 +128,19 @@ fun RuleStudioSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Rule Studio & Harvester", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    val hc = when (state.ipcHealth.state) {
-                        ProviderHealthState.CONNECTED -> BullGreen
-                        ProviderHealthState.STALE -> WarnAmber
-                        ProviderHealthState.PERMISSION_DENIED, ProviderHealthState.ERROR -> BearRed
+                    val hc = when {
+                        state.scheduler.isScanningNow -> WarnAmber
+                        state.scheduler.isRunning -> BullGreen
+                        state.scheduler.latestSnapshots.isNotEmpty() -> AccentCyan
                         else -> TextSec
                     }
-                    Text("IPC: ${state.ipcHealth.state.label} · ${state.ipcHealth.detail}", color = hc, fontSize = 10.sp, maxLines = 1)
+                    Text(
+                        "Local: ${state.scheduler.statusNote} · ${state.scheduler.watchlist.size} sym · ${state.scheduler.timeframes.size} TF",
+                        color = hc, fontSize = 10.sp, maxLines = 1
+                    )
                 }
-                IconButton(onClick = { viewModel.refreshIpcOverview() }) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Refresh IPC", tint = AccentCyan)
+                IconButton(onClick = { viewModel.scanOnce() }) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Scan Once", tint = AccentCyan)
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "Close Studio", tint = TextSec)
@@ -563,7 +566,7 @@ private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudio
             Text("Pick an observation to auto-load all compatible telemetry fields grouped by category:", color = TextSec, fontSize = 11.sp)
             val sources = (state.liveSnapshots + state.importedSnapshots).take(12)
             if (sources.isEmpty()) {
-                Text("No live /snapshot or imported ML Harvest rows yet. Refresh IPC or import a CSV/ZIP in ML Harvest tab.", color = TextSec, fontSize = 11.sp)
+                Text("No local V5 or imported ML Harvest rows yet. Tap Scan Once in Rules or import a CSV/ZIP in ML Harvest.", color = TextSec, fontSize = 11.sp)
             } else {
                 sources.forEach { snap ->
                     Surface(
@@ -644,10 +647,7 @@ private fun EventsTabContent(state: RuleStudioUiState, viewModel: RuleStudioView
     }
     Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedButton(onClick = { viewModel.syncTrajectoriesFromIpc() }) {
-                Text("Pull /trajectories", fontSize = 11.sp, color = AccentCyan)
-            }
-            Text("${filtered.size}/${state.events.size}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+            Text("${filtered.size}/${state.events.size} event(s)", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
         }
         CompactFilterBar(
             filter = state.eventsFilter,
@@ -655,7 +655,7 @@ private fun EventsTabContent(state: RuleStudioUiState, viewModel: RuleStudioView
         )
         if (filtered.isEmpty()) {
             Text(
-                if (state.events.isEmpty()) "No events or trajectories loaded yet. Tap Refresh IPC or Pull /trajectories."
+                if (state.events.isEmpty()) "No local events or trajectories recorded yet. Enable a rule and run Scan Once or Start."
                 else "No events match current filter.",
                 color = TextSec, fontSize = 12.sp
             )
@@ -698,7 +698,7 @@ private fun OutcomesTabContent(state: RuleStudioUiState, viewModel: RuleStudioVi
         Text("${filtered.size}/${state.outcomes.size} outcome(s)", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
         if (filtered.isEmpty()) {
             Text(
-                if (state.outcomes.isEmpty()) "No outcomes returned from /outcomes IPC yet."
+                if (state.outcomes.isEmpty()) "No outcomes tracked yet. Trigger an enabled local rule via Scan Once or Start."
                 else "No outcomes match current filter.",
                 color = TextSec, fontSize = 12.sp
             )
@@ -739,7 +739,7 @@ private fun OutcomesTabContent(state: RuleStudioUiState, viewModel: RuleStudioVi
                                 Text("Missing: ${o.missingFields.joinToString(", ")}", color = WarnAmber, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                             }
                             val provLabel = linkedTraj?.provenance?.label
-                                ?: if (o.outcomeId.startsWith("out-local-")) "Local Engine" else "Scanner IPC Live"
+                                ?: if (o.outcomeId.startsWith("out-local-")) "Local Engine" else "Imported Archive"
                             Text(
                                 "$provLabel · " + if (linkedTraj != null) "Tap to open trajectory (${linkedTraj.points.size} pts)" else "Tap to seed Method 3",
                                 color = if (linkedTraj != null) BullGreen else TextSec, fontSize = 9.sp
@@ -880,16 +880,16 @@ private fun MlHarvestTabContent(
     Column(modifier = Modifier.fillMaxSize().padding(10.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Scanner ML Harvest Status (/health)", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                val h = state.healthDto
-                if (h == null) {
-                    Text("Not loaded yet — tap Refresh IPC in header.", color = TextSec, fontSize = 11.sp)
-                } else {
-                    Text("Schema v${h.mlHarvestSchemaVersion} · Enabled=${h.mlHarvestEnabled} · Date=${h.mlHarvestActiveUtcDate}", color = TextPri, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                    Text("Fingerprint: ${h.mlHarvestHeaderFingerprint.take(24)}…", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                    Text("Universe: ${h.universeSymbolCount} · Live Rows: ${h.snapshotRowCount} · Active TFs: ${h.activeTimeframes.joinToString()}", color = TextSec, fontSize = 10.sp)
-                }
-                Text("Local imported/streamed snapshots: ${state.importedSnapshots.size}", color = BullGreen, fontSize = 11.sp)
+                Text("Standalone ML Harvest Archive", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Local schema: ${LocalMlHarvestStore.ARCHIVE_SCHEMA_TAG} (explicit schemaVersion, provenance & missingFields)",
+                    color = TextPri, fontSize = 10.sp, fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    "Offline .csv/.zip import validates headers by name and tags SCANNER_IMPORTED_ARCHIVE.",
+                    color = TextSec, fontSize = 10.sp
+                )
+                Text("Local & imported snapshots in DB: ${state.importedSnapshots.size}", color = BullGreen, fontSize = 11.sp)
             }
         }
 
@@ -917,8 +917,7 @@ private fun MlHarvestTabContent(
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { viewModel.syncMlHarvestFromIpc() }) { Text("Stream /ml_harvest", fontSize = 11.sp) }
-            OutlinedButton(onClick = onPickImport) { Text("Import CSV / ZIP", fontSize = 11.sp) }
+            Button(onClick = onPickImport) { Text("Import CSV / ZIP", fontSize = 11.sp) }
         }
 
         HorizontalDivider(color = BorderDark)

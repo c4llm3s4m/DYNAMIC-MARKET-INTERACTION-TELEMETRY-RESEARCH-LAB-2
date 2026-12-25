@@ -3,8 +3,6 @@ package com.siam.dmiatrl2.core.harvester
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.rules.RuleDirection
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
-import com.siam.dmiatrl2.core.telemetry.ScannerRecordedRuleEventDto
-import com.siam.dmiatrl2.core.telemetry.ScannerRecordedScanPointDto
 import com.siam.dmiatrl2.core.telemetry.StreamingMlHarvestImporter
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
@@ -62,117 +60,8 @@ object OutcomeCalculator {
     }
 }
 
-/** Converts PerpRadarScanner `/events`, `/outcomes`, and `/trajectories` into DMIATRL2 models. */
+/** Pure CSV parsers for legacy/offline PerpRadarScanner outcomes & trajectory exports. */
 object ScannerHarvesterMapper {
-
-    fun mapScanPoint(dto: ScannerRecordedScanPointDto, stepOffset: Int, role: TrajectoryRole): TrajectoryPoint {
-        val nums = LinkedHashMap<String, Double>()
-        val missing = ArrayList<String>()
-        fun putNum(id: String, v: Double?) {
-            if (v != null && v.isFinite()) nums[id] = v else missing.add(id)
-        }
-        putNum("LIVE_PRICE", dto.livePrice)
-        putNum("STRUCT", dto.struct.toDouble())
-        putNum("TACT", dto.tact.toDouble())
-        putNum("INV", dto.inv.toDouble())
-        putNum("CROWD", dto.crowd.toDouble())
-        putNum("TRADE", dto.trade.toDouble())
-        putNum("OI_DELTA_PCT", dto.oiDeltaPct)
-        putNum("OI_20B_PCT", dto.oi20bPct)
-        putNum("SMPE_RATIO", dto.smpeRatio)
-        putNum("DELTA_PCT", dto.deltaPct)
-        putNum("CLOSED_DELTA_PCT", dto.closedDeltaPct)
-        putNum("BUY_SHARE_PCT", dto.buySharePct)
-        putNum("SELL_SHARE_PCT", dto.sellSharePct)
-        putNum("EFFORT_RATIO", dto.effortRatio)
-        putNum("BAR_ELAPSED_RATIO", dto.barElapsedRatio)
-        putNum("EFFORT_PACE", dto.effortPace)
-        putNum("CLOSED_EFFORT_RATIO", dto.closedEffortRatio)
-        putNum("VOL_SCALE", dto.volScale)
-        putNum("RAW_INTENSITY", dto.rawIntensityYardstick)
-        putNum("LATEST_MOVE_PCT", dto.latestRawMovePct)
-        putNum("CHANGE_24H_PCT", dto.change24hPct)
-        putNum("QUOTE_VOL_24H", dto.quoteVolume24h)
-        putNum("OI_DELTA_STREAK_SCANS", dto.oiDeltaStreakScans?.toDouble())
-        putNum("MARK_INDEX_BASIS", dto.markIndexBasisPct)
-        putNum("FUNDING_RATE", dto.fundingRatePct)
-
-        val enums = LinkedHashMap<String, String>()
-        if (dto.confirmedStage.isNotBlank()) enums["CONFIRMED_STAGE"] = dto.confirmedStage
-        if (dto.bearSubStage.isNotBlank()) enums["BEAR_SUB_STAGE"] = dto.bearSubStage
-        if (dto.oiRegime.isNotBlank()) enums["OI_REGIME"] = dto.oiRegime
-        if (dto.oiRegime20.isNotBlank()) enums["OI_20B_REGIME"] = dto.oiRegime20
-        if (dto.flowRegime.isNotBlank()) enums["FLOW_REGIME"] = dto.flowRegime
-        if (dto.consensusState.isNotBlank()) enums["CONSENSUS"] = dto.consensusState
-        if (dto.intentState.isNotBlank()) enums["INTENT"] = dto.intentState
-        if (dto.tradeabilityTier.isNotBlank()) enums["TRADEABILITY_TIER"] = dto.tradeabilityTier
-
-        val bools = linkedMapOf(
-            "IS_CHOPPY" to dto.isChoppy,
-            "IS_DEAD_MARKET" to dto.isDeadMarket,
-            "IS_CLEAN_BULL" to dto.isCleanBull,
-            "IS_CLEAN_BEAR" to dto.isCleanBear,
-            "IS_A_PLUS_LONG" to dto.isAPlusLong,
-            "IS_A_PLUS_SHORT" to dto.isAPlusShort,
-            "IS_NEAR_EARLY_BULL" to dto.isNearEarlyBull,
-            "IS_LEVERAGED_STANDOFF" to dto.isLeveragedStandoff
-        )
-
-        return TrajectoryPoint(
-            stepOffset = stepOffset,
-            role = role,
-            timestampMs = dto.timestampMs,
-            barOpenTimeMs = dto.timestampMs,
-            isClosed = true,
-            price = dto.livePrice?.takeIf { it.isFinite() },
-            provenance = ObservationProvenance.SCANNER_IPC_LIVE,
-            availability = if (missing.isEmpty()) TelemetryAvailability.AVAILABLE else TelemetryAvailability.PARTIAL,
-            numericValues = nums,
-            enumValues = enums,
-            booleanValues = bools,
-            missingFields = missing
-        )
-    }
-
-    fun mapEventDto(dto: ScannerRecordedRuleEventDto): RecordedObservationEvent {
-        val tf = ChartTimeframe.entries.firstOrNull { it.apiValue.equals(dto.timeframe, ignoreCase = true) }
-            ?: ChartTimeframe.M5
-        val preList = dto.priorHistoryPoints + dto.historyPoints
-        val points = ArrayList<TrajectoryPoint>(preList.size + dto.postTriggerPoints.size)
-        if (preList.isNotEmpty()) {
-            val triggerIdx = preList.lastIndex
-            preList.forEachIndexed { idx, p ->
-                val offset = idx - triggerIdx
-                val role = if (offset == 0) TrajectoryRole.TRIGGER else TrajectoryRole.PRE
-                points.add(mapScanPoint(p, offset, role))
-            }
-        }
-        dto.postTriggerPoints.forEachIndexed { idx, p ->
-            points.add(mapScanPoint(p, idx + 1, TrajectoryRole.POST))
-        }
-        val reqPre = dto.requestedPreTriggerScans ?: 0
-        val reqPost = dto.maxPostTriggerScans ?: 0
-        val status = when {
-            dto.preHistoryTrimmed || dto.postHistoryTrimmed -> RecordingStatus.INCOMPLETE
-            dto.postTriggerPoints.size >= reqPost && (preList.size - 1) >= reqPre -> RecordingStatus.COMPLETE
-            else -> RecordingStatus.COLLECTING
-        }
-        return RecordedObservationEvent(
-            eventId = dto.id,
-            ruleId = dto.ruleId.ifBlank { null },
-            ruleName = dto.ruleName.ifBlank { null },
-            symbol = dto.symbol,
-            timeframe = tf,
-            triggerTimestampMs = dto.triggeredAtMs,
-            capturedAtMs = dto.triggeredAtMs,
-            provenance = ObservationProvenance.SCANNER_IPC_LIVE,
-            availability = if (points.isEmpty()) TelemetryAvailability.NO_DATA else TelemetryAvailability.AVAILABLE,
-            recordingStatus = status,
-            targetPrePoints = reqPre,
-            targetPostPoints = reqPost,
-            points = points
-        )
-    }
 
     fun parseOutcomesCsv(csv: String): List<TrackedOutcome> {
         val lines = csv.lineSequence().filter { it.isNotBlank() }.toList()

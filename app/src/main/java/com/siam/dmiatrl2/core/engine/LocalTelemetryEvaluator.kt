@@ -325,3 +325,59 @@ object LocalTelemetryEvaluator {
             )
         }
 }
+
+data class CaptureResolution(
+    val provenance: ObservationProvenance,
+    val matchedSnapshot: TelemetrySnapshot?
+)
+
+/**
+ * Strict timestamp-matching contract for Chart **Capture Now**.
+ * Never substitutes a live `DMIATRL2_LOCAL_ENGINE` snapshot for an older historical candle
+ * and never clamps timeframe (`"1m"` != `"5m"`).
+ */
+object LocalCaptureMatcher {
+    const val TIMESTAMP_TOLERANCE_MS = 1_000L
+
+    fun matchesChartCandle(
+        snapshot: TelemetrySnapshot,
+        targetSymbol: String,
+        targetTimeframe: String,
+        candleOpenTimeMs: Long,
+        candleCloseTimeMs: Long,
+        isCandleClosed: Boolean
+    ): Boolean {
+        if (snapshot.provenance != ObservationProvenance.DMIATRL2_LOCAL_ENGINE) return false
+        if (!snapshot.symbol.equals(targetSymbol.trim(), ignoreCase = true)) return false
+        if (!snapshot.timeframe.equals(targetTimeframe.trim(), ignoreCase = true)) return false
+        return if (isCandleClosed) {
+            snapshot.barOpenTimeMs > 0L &&
+                snapshot.barCloseTimeMs > 0L &&
+                kotlin.math.abs(snapshot.barOpenTimeMs - candleOpenTimeMs) <= TIMESTAMP_TOLERANCE_MS &&
+                kotlin.math.abs(snapshot.barCloseTimeMs - candleCloseTimeMs) <= TIMESTAMP_TOLERANCE_MS
+        } else {
+            // For forming candle, match only when the snapshot's open/active window matches the selected bar
+            snapshot.barOpenTimeMs > 0L &&
+                kotlin.math.abs(snapshot.barOpenTimeMs - candleOpenTimeMs) <= TIMESTAMP_TOLERANCE_MS
+        }
+    }
+
+    fun resolveCapture(
+        candidates: List<TelemetrySnapshot>,
+        targetSymbol: String,
+        targetTimeframe: String,
+        candleOpenTimeMs: Long,
+        candleCloseTimeMs: Long,
+        isCandleClosed: Boolean
+    ): CaptureResolution {
+        val matched = candidates.firstOrNull { snap ->
+            matchesChartCandle(snap, targetSymbol, targetTimeframe, candleOpenTimeMs, candleCloseTimeMs, isCandleClosed)
+        }
+        return if (matched != null) {
+            CaptureResolution(ObservationProvenance.DMIATRL2_LOCAL_ENGINE, matched)
+        } else {
+            CaptureResolution(ObservationProvenance.DMIATRL2_CHART_ONLY, null)
+        }
+    }
+}
+

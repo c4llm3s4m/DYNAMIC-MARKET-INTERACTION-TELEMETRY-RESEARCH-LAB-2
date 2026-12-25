@@ -1,6 +1,12 @@
-# PerpRadarScanner `TelemetryProvider` IPC Contract (Implemented v2)
+# PerpRadarScanner `TelemetryProvider` IPC Contract (RETIRED — Historical Reference)
 
-> **Verified read-only** against `C:/Users/User/AndroidStudioProjects/PerpRadarScanner`:
+> **STATUS: RETIRED AS OF STAGE 4**
+> DMIATRL2 is now a **100% standalone** Android research workbench powered by its own ported pure-Kotlin V5 engine pipeline (`core.engine`), `LocalMarketScheduler`, `LocalRuleEventRecorder`, and `LocalMlHarvestStore`.
+> - `com.siam.perpradarscanner.permission.READ_TELEMETRY` and `<queries>` entries were removed from `app/src/main/AndroidManifest.xml`.
+> - All live IPC clients/DTOs (`ScannerIpcContract.kt`, `ScannerTelemetryClient.kt`, `ScannerIpcDtos.kt`, `ProviderHealthMapper.kt`) were removed.
+> - Only offline header-validated `.csv` / `.zip` archive import (`StreamingMlHarvestImporter`, tagging `SCANNER_IMPORTED_ARCHIVE`) is retained so historical PerpRadar ML Harvest v4 archives remain readable forever.
+>
+> **Original read-only contract (preserved for historical reference):**
 > - `app/src/main/java/com/siam/perpradarscanner/telemetry/TelemetryProvider.kt`
 > - `app/src/main/java/com/siam/perpradarscanner/telemetry/TelemetryIpcModels.kt`
 > - `app/src/main/AndroidManifest.xml`

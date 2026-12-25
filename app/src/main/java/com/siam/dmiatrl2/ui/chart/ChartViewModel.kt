@@ -27,22 +27,16 @@ import com.siam.dmiatrl2.core.chart.indicators.RawIntensitySettings
 import com.siam.dmiatrl2.core.chart.indicators.TsiIndicator
 import com.siam.dmiatrl2.core.chart.indicators.TsiSeriesResult
 import com.siam.dmiatrl2.core.chart.indicators.TsiSettings
+import com.siam.dmiatrl2.core.engine.LocalCaptureMatcher
 import com.siam.dmiatrl2.core.engine.LocalEvaluationInput
 import com.siam.dmiatrl2.core.engine.LocalTelemetryEvaluator
 import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
 import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
 import com.siam.dmiatrl2.core.engine.ValtMoveMode
-import com.siam.dmiatrl2.core.telemetry.AndroidScannerTelemetryClient
+import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
+import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import com.siam.dmiatrl2.core.telemetry.IpcReadResult
-import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
-import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
-import com.siam.dmiatrl2.core.telemetry.ProviderHealthStatus
-import com.siam.dmiatrl2.core.telemetry.TelemetryHealthDto
-import com.siam.dmiatrl2.core.telemetry.TelemetryQuery
-import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
-import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshotRowDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -81,16 +75,9 @@ data class ChartUiState(
     val tsiSeries: TsiSeriesResult? = null,
     val ritSeries: RawIntensitySeriesResult? = null,
     val oiCoverage: OiCoverageState = OiCoverageState(),
-    val ipcHealth: ProviderHealthStatus = ProviderHealthStatus(
-        state = ProviderHealthState.NO_DATA,
-        checkedAtMs = 0L,
-        detail = "Checking PerpRadarScanner IPC…"
-    ),
-    val ipcHealthDto: TelemetryHealthDto? = null,
-    val matchedSnapshotRow: TelemetrySnapshotRowDto? = null,
-    val ipcCompareSnapshot: TelemetrySnapshot? = null,
     val snapshotCheckNote: String? = null,
     val localSnapshot: TelemetrySnapshot? = null,
+    val matchedLocalSnapshot: TelemetrySnapshot? = null,
     val isComputingLocal: Boolean = false,
     val localEngineNote: String? = null,
     val lastCapturedSnapshot: TelemetrySnapshot? = null,
@@ -104,9 +91,11 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
 
     private val api = BinanceFuturesClient()
     private val store = SqliteChartStore(application)
-    private val ipcClient = AndroidScannerTelemetryClient(application)
     private val historyBuffer = TelemetryHistoryBuffer()
     private val hysteresisTracker = StageHysteresisTracker()
+
+    /** Optional lookup into Rule Studio's live `LocalMarketScheduler` snapshot cache. */
+    var externalLocalSnapshotProvider: ((String, ChartTimeframe) -> TelemetrySnapshot?)? = null
 
     private val memoryCandles = LinkedHashMap<String, List<OhlcvCandle>>()
     private var loadJob: Job? = null
@@ -120,7 +109,6 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<ChartUiState> = _uiState.asStateFlow()
 
     init {
-        refreshIpcHealth()
         viewModelScope.launch {
             val saved = store.loadChartObservations()
             _uiState.update { it.copy(capturedCount = saved.size, savedObservations = saved) }
@@ -144,8 +132,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 statusNotice = null,
                 localSnapshot = null,
                 localEngineNote = null,
-                ipcCompareSnapshot = null,
-                matchedSnapshotRow = null
+                matchedLocalSnapshot = null
             )
         }
         loadMarket(clean, _uiState.value.timeframe)
@@ -162,36 +149,34 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 statusNotice = null,
                 localSnapshot = null,
                 localEngineNote = null,
-                ipcCompareSnapshot = null,
-                matchedSnapshotRow = null
+                matchedLocalSnapshot = null
             )
         }
         loadMarket(_uiState.value.symbol, timeframe)
     }
 
     fun refresh() {
-        refreshIpcHealth()
         loadMarket(_uiState.value.symbol, _uiState.value.timeframe)
     }
 
-    fun refreshIpcHealth() {
-        viewModelScope.launch {
-            when (val res = ipcClient.fetchHealth()) {
-                is IpcReadResult.Success -> _uiState.update {
-                    it.copy(ipcHealth = res.health, ipcHealthDto = res.data)
-                }
-                is IpcReadResult.Unavailable -> _uiState.update {
-                    it.copy(ipcHealth = res.health, ipcHealthDto = null)
-                }
-            }
+    /** Matches only an exact fresh `DMIATRL2_LOCAL_ENGINE` bar — never substitutes for older candles. */
+    fun resolveLocalSnapshotForSelection(candle: OhlcvCandle): TelemetrySnapshot? {
+        val state = _uiState.value
+        val candidates = buildList {
+            externalLocalSnapshotProvider?.invoke(state.symbol, state.timeframe)?.let(this::add)
+            state.localSnapshot?.let(this::add)
         }
+        return LocalCaptureMatcher.resolveCapture(
+            candidates = candidates,
+            targetSymbol = state.symbol,
+            targetTimeframe = state.timeframe.apiValue,
+            candleOpenTimeMs = candle.openTimeMs,
+            candleCloseTimeMs = candle.closeTimeMs,
+            isCandleClosed = candle.isClosed
+        ).matchedSnapshot
     }
 
-    /**
-     * Queries `/snapshot?symbol=<sym>&timeframe=<tf>` with strict timeframe equality
-     * and matches ONLY if the fresh Scanner row corresponds to the exact selected candle.
-     */
-    fun inspectSelectedCandleSnapshot() {
+    private fun updateSnapshotMatchNote() {
         val state = _uiState.value
         val candle = when (val sel = state.selection) {
             is ChartSelection.CandleSelection -> OhlcvCandle(
@@ -199,45 +184,13 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
             )
             else -> state.window.allAscending().lastOrNull()
         }
-        viewModelScope.launch {
-            val q = TelemetryQuery(symbol = state.symbol, timeframe = state.timeframe.apiValue)
-            when (val res = ipcClient.fetchSnapshot(q)) {
-                is IpcReadResult.Unavailable -> _uiState.update {
-                    it.copy(
-                        matchedSnapshotRow = null,
-                        ipcCompareSnapshot = null,
-                        snapshotCheckNote = "Snapshot unavailable (${res.health.state.label}): ${res.health.detail}"
-                    )
-                }
-                is IpcReadResult.Success -> {
-                    val row = res.data.rows.firstOrNull { r ->
-                        candle != null && r.matchesChartCandle(
-                            targetSymbol = state.symbol,
-                            targetTimeframe = state.timeframe.apiValue,
-                            candleOpenTimeMs = candle.openTimeMs,
-                            candleCloseTimeMs = candle.closeTimeMs,
-                            isCandleClosed = candle.isClosed
-                        )
-                    }
-                    val compareSnap = (row ?: res.data.rows.firstOrNull())?.toTelemetrySnapshot(
-                        headerFingerprint = _uiState.value.ipcHealthDto?.mlHarvestHeaderFingerprint
-                    )
-                    val note = when {
-                        row != null -> "Matched fresh SCANNER_IPC_LIVE snapshot for exact ${state.symbol} ${state.timeframe.label} bar."
-                        res.data.rows.isEmpty() -> "No /snapshot row for ${state.symbol} ${state.timeframe.label} (strict TF match — never clamped)."
-                        res.data.rows.first().isStale -> "Scanner row exists but is STALE — not substituted for live capture."
-                        else -> "Selected bar is older than Scanner's live /snapshot — never substituted with current telemetry."
-                    }
-                    _uiState.update {
-                        it.copy(
-                            matchedSnapshotRow = row,
-                            ipcCompareSnapshot = compareSnap,
-                            snapshotCheckNote = note
-                        )
-                    }
-                }
-            }
+        val matched = candle?.let { resolveLocalSnapshotForSelection(it) }
+        val note = when {
+            candle == null -> "No chart candles loaded yet."
+            matched != null -> "Matched exact ${state.symbol} ${state.timeframe.label} DMIATRL2_LOCAL_ENGINE bar."
+            else -> "Selected bar is older than the latest local V5 snapshot — Capture Now will tag DMIATRL2_CHART_ONLY."
         }
+        _uiState.update { it.copy(matchedLocalSnapshot = matched, snapshotCheckNote = note) }
     }
 
     fun setToolMode(mode: ChartToolMode) {
@@ -357,8 +310,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openTelemetryInspector() {
-        refreshIpcHealth()
-        inspectSelectedCandleSnapshot()
+        updateSnapshotMatchNote()
         computeLocalTelemetryForChart()
         _uiState.update { it.copy(showTelemetryDialog = true) }
     }
@@ -434,6 +386,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         )
                     }
+                    updateSnapshotMatchNote()
                 }
             } catch (e: Exception) {
                 if (_uiState.value.symbol == symbol && _uiState.value.timeframe == timeframe) {
@@ -517,11 +470,11 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Chart-driven **Capture Now**.
-     * Queries live `/snapshot?symbol=<sym>&timeframe=<tf>` with strict timeframe equality:
-     * - Saves [ObservationProvenance.SCANNER_IPC_LIVE] ONLY when a fresh row matches the exact bar.
-     * - Otherwise saves [ObservationProvenance.DMIATRL2_CHART_ONLY] (never substitutes live data
-     *   for an older historical candle, and refuses `PriceLevelSelection` / `RangeSelection`).
+     * Standalone chart-driven **Capture Now**.
+     * - Checks exact matching `DMIATRL2_LOCAL_ENGINE` snapshot (from `LocalMarketScheduler`
+     *   or `LocalTelemetryEvaluator`) for the selected `(symbol, timeframe, bar)` first.
+     * - Falls back honestly to [ObservationProvenance.DMIATRL2_CHART_ONLY] for older historical
+     *   candles — NEVER substitutes a live snapshot for a historical selection.
      */
     fun captureSelectedObservation() {
         val state = _uiState.value
@@ -546,21 +499,9 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
             null -> state.window.allAscending().lastOrNull() ?: return
         }
         viewModelScope.launch {
-            val q = TelemetryQuery(symbol = state.symbol, timeframe = state.timeframe.apiValue)
-            val liveRow = when (val res = ipcClient.fetchSnapshot(q, nowMs)) {
-                is IpcReadResult.Success -> res.data.rows.firstOrNull { r ->
-                    r.matchesChartCandle(
-                        targetSymbol = state.symbol,
-                        targetTimeframe = state.timeframe.apiValue,
-                        candleOpenTimeMs = candle.openTimeMs,
-                        candleCloseTimeMs = candle.closeTimeMs,
-                        isCandleClosed = candle.isClosed
-                    )
-                }
-                is IpcReadResult.Unavailable -> null
-            }
-            val provenance = if (liveRow != null) {
-                ObservationProvenance.SCANNER_IPC_LIVE
+            val matchedLocal = resolveLocalSnapshotForSelection(candle)
+            val provenance = if (matchedLocal != null) {
+                ObservationProvenance.DMIATRL2_LOCAL_ENGINE
             } else {
                 ObservationProvenance.DMIATRL2_CHART_ONLY
             }
@@ -582,16 +523,13 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
             )
             store.insertChartObservation(record)
             val saved = store.loadChartObservations()
-            val capturedSnapshot = liveRow?.toTelemetrySnapshot(
-                headerFingerprint = state.ipcHealthDto?.mlHarvestHeaderFingerprint
-            )
             _uiState.update {
                 it.copy(
                     capturedCount = saved.size,
                     savedObservations = saved,
-                    matchedSnapshotRow = liveRow,
-                    lastCapturedSnapshot = capturedSnapshot,
-                    statusNotice = "Saved ${state.symbol} ${state.timeframe.label} as ${provenance.name} (#${saved.size})."
+                    matchedLocalSnapshot = matchedLocal,
+                    lastCapturedSnapshot = matchedLocal,
+                    statusNotice = "Saved ${state.symbol} ${state.timeframe.label} as ${provenance.label} (#${saved.size})."
                 )
             }
         }

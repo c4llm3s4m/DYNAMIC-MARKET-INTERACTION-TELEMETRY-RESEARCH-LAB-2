@@ -57,8 +57,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.siam.dmiatrl2.core.chart.ChartSelection
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.harvester.SchedulerState
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
-import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -82,6 +82,7 @@ private val WarnAmber = Color(0xFFF59E0B)
 @Composable
 fun ChartScreen(
     viewModel: ChartViewModel,
+    schedulerState: SchedulerState = SchedulerState(),
     onOpenRuleStudio: (seedSnapshot: TelemetrySnapshot?, seedSymbol: String?, seedTf: ChartTimeframe?) -> Unit = { _, _, _ -> }
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -154,21 +155,26 @@ fun ChartScreen(
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                 )
             }
-            val healthColor = when (state.ipcHealth.state) {
-                ProviderHealthState.CONNECTED -> BullGreen
-                ProviderHealthState.STALE -> WarnAmber
-                ProviderHealthState.PERMISSION_DENIED, ProviderHealthState.ERROR -> BearRed
+            val localColor = when {
+                schedulerState.isScanningNow -> WarnAmber
+                schedulerState.isRunning || schedulerState.latestSnapshots.isNotEmpty() -> BullGreen
                 else -> TextSec
+            }
+            val localLabel = when {
+                schedulerState.isScanningNow -> "Local: Scanning"
+                schedulerState.isRunning -> "Local: ${schedulerState.latestSnapshots.size} rows"
+                schedulerState.latestSnapshots.isNotEmpty() -> "Local: ${schedulerState.latestSnapshots.size} rows"
+                else -> "Local: Idle"
             }
             Surface(
                 shape = RoundedCornerShape(6.dp),
-                color = healthColor.copy(alpha = 0.14f),
-                border = BorderStroke(1.dp, healthColor.copy(alpha = 0.45f)),
+                color = localColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, localColor.copy(alpha = 0.45f)),
                 modifier = Modifier.clickable { viewModel.openTelemetryInspector() }
             ) {
                 Text(
-                    text = "IPC: ${state.ipcHealth.state.label}",
-                    color = healthColor,
+                    text = localLabel,
+                    color = localColor,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
@@ -346,14 +352,15 @@ fun ChartScreen(
                             }
                         }
                         OutlinedButton(onClick = {
-                            val seed = state.matchedSnapshotRow
-                                ?.takeIf {
-                                    sel is ChartSelection.CandleSelection && it.matchesChartCandle(
-                                        sel.symbol, sel.timeframe.apiValue, sel.openTimeMs, sel.closeTimeMs, sel.isClosed
+                            val seed = if (sel is ChartSelection.CandleSelection) {
+                                viewModel.resolveLocalSnapshotForSelection(
+                                    com.siam.dmiatrl2.core.chart.OhlcvCandle(
+                                        sel.openTimeMs, sel.closeTimeMs, sel.open, sel.high, sel.low, sel.close, sel.volume, sel.isClosed
                                     )
-                                }
-                                ?.toTelemetrySnapshot(headerFingerprint = state.ipcHealthDto?.mlHarvestHeaderFingerprint)
-                                ?: state.lastCapturedSnapshot
+                                ) ?: state.lastCapturedSnapshot
+                            } else {
+                                state.lastCapturedSnapshot
+                            }
                             onOpenRuleStudio(seed, state.symbol, state.timeframe)
                         }) {
                             Text("Create Rule", fontSize = 11.sp, color = TextPri)
@@ -379,43 +386,25 @@ fun ChartScreen(
         AlertDialog(
             containerColor = PanelDark,
             onDismissRequest = { viewModel.dismissTelemetryInspector() },
-            title = { Text("Telemetry & IPC Status", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            title = { Text("Local Telemetry & Engine Status", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("PerpRadarScanner IPC: ${state.ipcHealth.state.label}", color = AccentCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    if (state.ipcHealth.detail.isNotBlank()) {
-                        Text(state.ipcHealth.detail, color = TextSec, fontSize = 11.sp)
-                    }
-                    state.ipcHealthDto?.let { h ->
-                        Text(
-                            text = "Universe: ${h.universeSymbolCount} · Rows: ${h.snapshotRowCount} · WS: ${h.wsState}\nML Harvest v${h.mlHarvestSchemaVersion} (${if (h.mlHarvestEnabled) "ON" else "OFF"}) · fp=${h.mlHarvestHeaderFingerprint.take(10)}",
-                            color = TextSec,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
+                    Text(
+                        "Standalone V5 Engine (DMIATRL2_LOCAL_ENGINE)",
+                        color = BullGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "Scheduler: ${schedulerState.statusNote} · Watchlist: ${schedulerState.watchlist.size} symbol(s)",
+                        color = TextSec, fontSize = 10.sp
+                    )
                     state.snapshotCheckNote?.let { note ->
                         Text(
                             text = note,
-                            color = if (state.matchedSnapshotRow != null) BullGreen else WarnAmber,
+                            color = if (state.matchedLocalSnapshot != null) BullGreen else WarnAmber,
                             fontSize = 10.sp
-                        )
-                    }
-                    HorizontalDivider(color = BorderDark)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Local Engine vs. IPC", color = BullGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            text = "DMIATRL2_LOCAL_ENGINE",
-                            color = TextSec,
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace
                         )
                     }
                     if (state.isComputingLocal) {
@@ -425,9 +414,8 @@ fun ChartScreen(
                         Text(note, color = TextSec, fontSize = 10.sp)
                     }
                     val localSnap = state.localSnapshot
-                    val ipcSnap = state.ipcCompareSnapshot
                     if (localSnap != null) {
-                        LocalVsIpcCompareTable(local = localSnap, ipc = ipcSnap)
+                        LocalTelemetrySummaryTable(local = localSnap)
                     }
                     HorizontalDivider(color = BorderDark)
                     Text("OI Status (TSI): ${state.oiCoverage.status.label}", color = WarnAmber, fontSize = 11.sp)
@@ -565,9 +553,8 @@ private fun SymbolPickerDialog(
 }
 
 @Composable
-private fun LocalVsIpcCompareTable(
-    local: com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot,
-    ipc: com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot?
+private fun LocalTelemetrySummaryTable(
+    local: TelemetrySnapshot
 ) {
     fun fmtNum(v: Double?, dec: Int = 2): String = when {
         v == null || !v.isFinite() -> "—"
@@ -606,45 +593,26 @@ private fun LocalVsIpcCompareTable(
         Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(modifier = Modifier.fillMaxWidth()) {
                 Text("Metric", color = TextSec, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1.1f))
-                Text("Local", color = BullGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1.2f))
-                Text(if (ipc != null) "IPC" else "IPC (—)", color = AccentCyan, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1.2f))
+                Text("Local V5", color = BullGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1.5f))
             }
             HorizontalDivider(color = BorderDark)
             for ((label, key, dec) in numericRows) {
-                val lv = local.numericValues[key]
-                val iv = ipc?.numericValues?.get(key)
                 Row(modifier = Modifier.fillMaxWidth()) {
                     Text(label, color = TextSec, fontSize = 9.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1.1f))
-                    Text(fmtNum(lv, dec), color = TextPri, fontSize = 9.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1.2f))
-                    Text(
-                        fmtNum(iv, dec),
-                        color = if (iv != null && lv != null && kotlin.math.abs(iv - lv) <= 0.01) BullGreen else if (iv != null) WarnAmber else TextSec,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.weight(1.2f)
-                    )
+                    Text(fmtNum(local.numericValues[key], dec), color = TextPri, fontSize = 9.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1.5f))
                 }
             }
             HorizontalDivider(color = BorderDark)
             for ((label, key) in enumRows) {
-                val lv = local.enumValues[key] ?: "—"
-                val iv = ipc?.enumValues?.get(key) ?: "—"
                 Row(modifier = Modifier.fillMaxWidth()) {
                     Text(label, color = TextSec, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(0.9f))
-                    Text(lv, color = TextPri, fontSize = 8.5.sp, maxLines = 1, modifier = Modifier.weight(1.3f))
-                    Text(
-                        iv,
-                        color = if (ipc != null && iv == lv) BullGreen else if (ipc != null) WarnAmber else TextSec,
-                        fontSize = 8.5.sp,
-                        maxLines = 1,
-                        modifier = Modifier.weight(1.3f)
-                    )
+                    Text(local.enumValues[key] ?: "—", color = TextPri, fontSize = 8.5.sp, maxLines = 1, modifier = Modifier.weight(1.7f))
                 }
             }
             if (local.missingFields.isNotEmpty()) {
                 HorizontalDivider(color = BorderDark)
                 Text(
-                    "Local missing (${local.missingFields.size}): ${local.missingFields.take(6).joinToString(", ")}${if (local.missingFields.size > 6) "…" else ""}",
+                    "Missing (${local.missingFields.size}): ${local.missingFields.take(6).joinToString(", ")}${if (local.missingFields.size > 6) "…" else ""}",
                     color = WarnAmber,
                     fontSize = 8.5.sp
                 )
@@ -658,4 +626,5 @@ private fun LocalVsIpcCompareTable(
         }
     }
 }
+
 

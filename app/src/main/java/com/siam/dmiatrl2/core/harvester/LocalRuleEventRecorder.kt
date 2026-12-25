@@ -346,3 +346,19 @@ class LocalRuleEventRecorder(
         missingFields = s.missingFields
     )
 }
+
+/**
+ * Pure-Kotlin startup recovery helper converting leftover in-flight `COLLECTING` trajectories
+ * and `PENDING` local outcomes from a prior process kill into `INTERRUPTED`, preserving all
+ * genuine recorded `PRE`/`TRIGGER` points without fabricating missing `POST` bars.
+ */
+object StartupRecoveryHelper {
+    fun recoverInterruptedEvents(events: List<RecordedObservationEvent>): List<RecordedObservationEvent> =
+        events.filter { it.recordingStatus == RecordingStatus.COLLECTING }
+            .map { it.copy(recordingStatus = RecordingStatus.INTERRUPTED) }
+
+    fun recoverInterruptedOutcomes(outcomes: List<TrackedOutcome>): List<TrackedOutcome> =
+        outcomes.filter { it.status == OutcomeStatus.PENDING }
+            .map { it.copy(status = OutcomeStatus.INTERRUPTED) }
+}
+

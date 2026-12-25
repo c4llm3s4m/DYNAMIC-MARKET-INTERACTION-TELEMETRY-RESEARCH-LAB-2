@@ -6,8 +6,6 @@ import com.siam.dmiatrl2.core.chart.RateLimitMode
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
-import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshotRowDto
-import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -253,44 +251,7 @@ class EngineParityTest {
     }
 
     @Test
-    fun scannerSnapshotDto_sharesExactFieldKeysWithLocalSnapshot() {
-        val json = Json { ignoreUnknownKeys = true }
-        val sampleIpcJson = """
-            {
-              "symbol": "BTCUSDT",
-              "timeframe": "5m",
-              "livePrice": 96500.0,
-              "barOpenTimeMs": 1735000000000,
-              "barCloseTimeMs": 1735000299999,
-              "capturedAtMs": 1735000305000,
-              "hasClosedBar": true,
-              "isStale": false,
-              "struct": 72,
-              "tact": 68,
-              "inv": 65,
-              "crowd": 28,
-              "trade": 74,
-              "oiDeltaPct": 1.25,
-              "smpeRatio": 1.45,
-              "deltaPct": 14.0,
-              "effortRatio": 1.32,
-              "volScale": 1.0,
-              "rawIntensity": 0.92,
-              "markIndexBasisPct": 0.04,
-              "fundingRatePct": 0.01,
-              "confirmedStage": "EARLY BULL",
-              "bearSubStage": "NONE",
-              "oiRegime": "NEW LONGS",
-              "oi20bRegime": "NEW LONG EXPANSION",
-              "flowRegime": "EXPANSIVE BUYING",
-              "consensus": "STRONG BULLISH CONTINUATION",
-              "intent": "INITIATIVE BUYING",
-              "tradeabilityTier": "GOOD"
-            }
-        """.trimIndent()
-
-        val ipcDto = json.decodeFromString(TelemetrySnapshotRowDto.serializer(), sampleIpcJson)
-        val ipcSnap = ipcDto.toTelemetrySnapshot()
+    fun localSnapshot_exposesFullCanonicalCatalogFieldKeys() {
         val klines = buildBullishKlines()
         val localInput = LocalEvaluationInput(
             symbol = "BTCUSDT",
@@ -305,17 +266,15 @@ class EngineParityTest {
         )
         val localSnap = LocalTelemetryEvaluator.toTelemetrySnapshot(LocalTelemetryEvaluator.evaluate(localInput), localInput)
 
-        assertEquals(ObservationProvenance.SCANNER_IPC_LIVE, ipcSnap.provenance)
         assertEquals(ObservationProvenance.DMIATRL2_LOCAL_ENGINE, localSnap.provenance)
-        // Every core comparison key must align 1-to-1 across IPC and Local snapshots
-        val sharedKeys = listOf(
-            "STRUCT", "TACT", "INV", "CROWD", "TRADE",
-            "SMPE_RATIO", "OI_DELTA_PCT", "DELTA_PCT", "EFFORT_RATIO",
+        val canonicalKeys = listOf(
+            "LIVE_PRICE", "STRUCT", "TACT", "INV", "CROWD", "TRADE",
+            "SMPE_RATIO", "OI_DELTA_PCT", "OI_20B_PCT", "DELTA_PCT", "EFFORT_RATIO",
             "VOL_SCALE", "RAW_INTENSITY", "MARK_INDEX_BASIS", "FUNDING_RATE"
         )
-        for (k in sharedKeys) {
-            assertTrue("IPC missing $k", k in ipcSnap.numericValues)
-            assertTrue("Local missing $k", k in localSnap.numericValues)
+        for (k in canonicalKeys) {
+            assertTrue("Local snapshot missing $k", k in localSnap.numericValues)
+            assertTrue("Catalog missing $k", TelemetryFieldCatalog.find(k) != null)
         }
     }
 

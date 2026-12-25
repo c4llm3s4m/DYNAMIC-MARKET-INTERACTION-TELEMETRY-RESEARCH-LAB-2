@@ -1,8 +1,6 @@
 package com.siam.dmiatrl2.core.chart
 
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
-import com.siam.dmiatrl2.core.telemetry.ProviderHealthMapper
-import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -88,14 +86,7 @@ class ChartDataAndSelectionTest {
     }
 
     @Test
-    fun unavailableIpcAndChartOnlyRecordNeverFabricateScannerTelemetry() {
-        val notInstalled = ProviderHealthMapper.fromFailure(ProviderHealthMapper.FailureKind.PACKAGE_NOT_INSTALLED, 1000L)
-        val denied = ProviderHealthMapper.fromFailure(ProviderHealthMapper.FailureKind.PERMISSION_DENIED, 1000L)
-        val noData = ProviderHealthMapper.fromFailure(ProviderHealthMapper.FailureKind.EMPTY_OR_NOT_FOUND, 1000L)
-        assertEquals(ProviderHealthState.NOT_INSTALLED, notInstalled.state)
-        assertEquals(ProviderHealthState.PERMISSION_DENIED, denied.state)
-        assertEquals(ProviderHealthState.NO_DATA, noData.state)
-
+    fun chartOnlyRecordAndClampedPeriodNeverFabricateTelemetry() {
         val record = ChartObservationRecord(
             observationId = "c-1",
             symbol = "BTCUSDT",
