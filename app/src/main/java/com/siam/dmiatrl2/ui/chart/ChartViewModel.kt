@@ -68,7 +68,9 @@ data class ChartUiState(
     val errorMessage: String? = null,
     val statusNotice: String? = null,
     val toolMode: ChartToolMode = ChartToolMode.BROWSE,
-    val crosshairIndex: Int? = null,
+    val crosshairOpenTimeMs: Long? = null,
+    val crosshairPrice: Double? = null,
+    val crosshairMagnetEnabled: Boolean = false,
     val selection: ChartSelection? = null,
     val pendingRangeStart: Pair<Long, Double>? = null,
     val ravvEnabled: Boolean = true,
@@ -154,7 +156,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 symbol = clean,
                 activeMeta = meta,
                 selection = null,
-                crosshairIndex = null,
+                crosshairOpenTimeMs = null,
+                crosshairPrice = null,
                 pendingRangeStart = null,
                 statusNotice = null,
                 localSnapshot = null,
@@ -172,7 +175,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 timeframe = timeframe,
                 selection = null,
-                crosshairIndex = null,
+                crosshairOpenTimeMs = null,
+                crosshairPrice = null,
                 pendingRangeStart = null,
                 statusNotice = null,
                 localSnapshot = null,
@@ -207,7 +211,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
      * - Allocation-light O(1)-tail upsert (zero `sortedMapOf` churn per tick).
      * - Short-circuits stale, duplicate, and closed->forming downgrades cleanly.
      * - Recomputes decoupled indicators on bar close OR when a new bar opens (prevents RAVV vanishing!).
-     * - NEVER overwrites or shifts user `selection`, `crosshairIndex`, or `pendingRangeStart`.
+     * - NEVER overwrites or shifts user `selection`, `crosshairOpenTimeMs`, `crosshairPrice`, or `pendingRangeStart`.
      */
     private fun handleLiveKlineUpdate(symbol: String, timeframe: ChartTimeframe, candle: OhlcvCandle) {
         var barAppended = false
@@ -313,8 +317,26 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateCrosshairIndex(index: Int?) {
-        _uiState.update { if (it.crosshairIndex == index) it else it.copy(crosshairIndex = index) }
+    fun updateCrosshair(openTimeMs: Long?, price: Double?) {
+        val cleanPrice = price?.takeIf { it.isFinite() && it > 0.0 }
+        _uiState.update {
+            if (it.crosshairOpenTimeMs == openTimeMs && it.crosshairPrice == cleanPrice) {
+                it
+            } else {
+                it.copy(crosshairOpenTimeMs = openTimeMs, crosshairPrice = cleanPrice)
+            }
+        }
+    }
+
+    fun toggleCrosshairMagnet() {
+        _uiState.update { it.copy(crosshairMagnetEnabled = !it.crosshairMagnetEnabled) }
+    }
+
+    fun clearCrosshair() {
+        _uiState.update {
+            if (it.crosshairOpenTimeMs == null && it.crosshairPrice == null) it
+            else it.copy(crosshairOpenTimeMs = null, crosshairPrice = null)
+        }
     }
 
     fun onCandleTapped(index: Int) {
@@ -323,14 +345,17 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         val candle = candles.getOrNull(index) ?: return
         when (state.toolMode) {
             ChartToolMode.BROWSE -> {
-                _uiState.update { it.copy(crosshairIndex = index) }
+                _uiState.update {
+                    it.copy(crosshairOpenTimeMs = candle.openTimeMs, crosshairPrice = candle.close)
+                }
             }
             ChartToolMode.CANDLE -> {
                 val sel = CandleWindowMerger.buildCandleSelection(state.symbol, state.timeframe, candle)
                 _uiState.update {
                     it.copy(
                         selection = sel,
-                        crosshairIndex = index,
+                        crosshairOpenTimeMs = candle.openTimeMs,
+                        crosshairPrice = candle.close,
                         pendingRangeStart = null,
                         statusNotice = null
                     )
@@ -392,7 +417,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 selection = null,
-                crosshairIndex = null,
+                crosshairOpenTimeMs = null,
+                crosshairPrice = null,
                 pendingRangeStart = null,
                 statusNotice = null
             )

@@ -62,6 +62,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.siam.dmiatrl2.core.chart.BinanceKlineWsParser
+import com.siam.dmiatrl2.core.chart.ChartCrosshairMath
 import com.siam.dmiatrl2.core.chart.ChartSelection
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.chart.LiveStreamState
@@ -119,13 +120,32 @@ fun ChartScreen(
         }
     }
 
-    val candles = state.window.allAscending()
+    // Cache ascending list so the 1s countdown tick never rebuilds it every frame
+    val candles = remember(state.window) { state.window.allAscending() }
     val liveCandle = candles.lastOrNull()
     val trailingCloseMs = liveCandle?.takeIf { !it.isClosed }?.closeTimeMs
     val exchangeNowMs = nowMs + state.serverTimeOffsetMs
     val countdownText = trailingCloseMs?.let { BinanceKlineWsParser.formatCountdown(it - exchangeNowMs) }
-    val readoutIdx = state.crosshairIndex ?: candles.lastIndex.takeIf { it >= 0 }
+    val crosshairIdx = remember(candles, state.crosshairOpenTimeMs) {
+        ChartCrosshairMath.resolveCandleIndex(candles, state.crosshairOpenTimeMs)
+    }
+    val readoutIdx = crosshairIdx ?: candles.lastIndex.takeIf { it >= 0 }
     val readoutCandle = readoutIdx?.let { candles.getOrNull(it) }
+    val readoutMetrics = remember(readoutCandle) {
+        readoutCandle?.let { ChartCrosshairMath.computeBarMetrics(it) }
+    }
+    val readoutRavv = remember(state.ravvEnabled, state.ravvSeries, readoutCandle?.openTimeMs) {
+        if (!state.ravvEnabled || readoutCandle == null) null
+        else state.ravvSeries?.bars?.firstOrNull { it.openTimeMs == readoutCandle.openTimeMs }
+    }
+    val readoutTsi = remember(state.tsiEnabled, state.tsiSeries, readoutCandle?.openTimeMs) {
+        if (!state.tsiEnabled || readoutCandle == null) null
+        else state.tsiSeries?.bars?.firstOrNull { it.openTimeMs == readoutCandle.openTimeMs }
+    }
+    val readoutRit = remember(state.ritEnabled, state.ritSeries, readoutCandle?.openTimeMs) {
+        if (!state.ritEnabled || readoutCandle == null) null
+        else state.ritSeries?.bars?.firstOrNull { it.openTimeMs == readoutCandle.openTimeMs }
+    }
     val utcFmt = remember {
         SimpleDateFormat("yyyy-MM-dd HH:mm 'UTC'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
     }
@@ -264,7 +284,7 @@ fun ChartScreen(
             CompactPill("RIT", state.ritEnabled, AccentCyan) { viewModel.toggleRit() }
         }
 
-        // 3. OHLCV Crosshair Readout Strip (compact UTC stamp fits cleanly at phone width)
+        // 3. OHLCV + Indicator Crosshair Readout Strip (scrolls cleanly on narrow screens)
         if (readoutCandle != null) {
             Row(
                 modifier = Modifier
@@ -276,17 +296,59 @@ fun ChartScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val p = state.activeMeta.pricePrecision
+                val bull = readoutCandle.close >= readoutCandle.open
+                val dirColor = if (bull) BullGreen else BearRed
                 Text("O ${formatPriceShort(readoutCandle.open, p)}", color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
                 Text("H ${formatPriceShort(readoutCandle.high, p)}", color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
                 Text("L ${formatPriceShort(readoutCandle.low, p)}", color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
-                Text("C ${formatPriceShort(readoutCandle.close, p)}", color = if (readoutCandle.close >= readoutCandle.open) BullGreen else BearRed, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                Text("C ${formatPriceShort(readoutCandle.close, p)}", color = dirColor, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                readoutMetrics?.changePct?.let { pct ->
+                    Text(
+                        text = String.format(Locale.US, "%+.2f%%", pct),
+                        color = if (pct >= 0.0) BullGreen else BearRed,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text("V ${ChartCrosshairMath.formatVolumeCompact(readoutCandle.volume)}", color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                readoutMetrics?.takerBuyPct?.let { tbPct ->
+                    val delta = readoutMetrics.netDelta
+                    val deltaTxt = delta?.let { d ->
+                        val sign = if (d >= 0.0) "+" else ""
+                        " Δ$sign${ChartCrosshairMath.formatVolumeCompact(d)}"
+                    } ?: ""
+                    Text(
+                        text = String.format(Locale.US, "TB %.0f%%", tbPct) + deltaTxt,
+                        color = if ((delta ?: 0.0) >= 0.0) BullGreen else BearRed,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                if (readoutRavv != null && (readoutRavv.vwap != null || readoutRavv.adx != null)) {
+                    val vwapTxt = readoutRavv.vwap?.let { "VWAP ${formatPriceShort(it, p)}" } ?: ""
+                    val adxTxt = readoutRavv.adx?.let { String.format(Locale.US, "ADX %.0f", it) } ?: ""
+                    val joined = listOf(vwapTxt, adxTxt).filter { it.isNotEmpty() }.joinToString(" ")
+                    Text(joined, color = BullGreen, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                }
+                readoutTsi?.tsi?.let { tsiVal ->
+                    Text(String.format(Locale.US, "TSI %.0f", tsiVal), color = WarnAmber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                }
+                readoutRit?.rawMovePct?.let { ritVal ->
+                    Text(String.format(Locale.US, "RIT %.2f%%", ritVal), color = AccentCyan, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                }
                 Text(
                     text = if (readoutCandle.isClosed) "CLSD" else "OPEN",
                     color = if (readoutCandle.isClosed) TextSec else AccentCyan,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold
                 )
-                Text(utcCompactFmt.format(Date(readoutCandle.openTimeMs)), color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                Text(
+                    text = utcCompactFmt.format(Date(readoutCandle.openTimeMs)),
+                    color = if (crosshairIdx != null) TextPri else TextSec,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace
+                )
             }
         }
 
@@ -303,7 +365,9 @@ fun ChartScreen(
                 candles = candles,
                 pricePrecision = state.activeMeta.pricePrecision,
                 toolMode = state.toolMode,
-                crosshairIndex = state.crosshairIndex,
+                crosshairOpenTimeMs = state.crosshairOpenTimeMs,
+                crosshairPrice = state.crosshairPrice,
+                crosshairMagnetEnabled = state.crosshairMagnetEnabled,
                 selection = state.selection,
                 pendingRangeStart = state.pendingRangeStart,
                 ravvSeries = state.ravvSeries,
@@ -314,7 +378,7 @@ fun ChartScreen(
                 showRit = state.ritEnabled,
                 onCandleTap = viewModel::onCandleTapped,
                 onPriceLevelTap = viewModel::onPriceLevelTapped,
-                onCrosshairChanged = viewModel::updateCrosshairIndex,
+                onCrosshairChanged = viewModel::updateCrosshair,
                 onRequestOlderHistory = viewModel::loadOlderHistory,
                 returnToLatestToken = state.returnToLatestToken,
                 countdownText = countdownText,
@@ -377,6 +441,23 @@ fun ChartScreen(
                     }
                 }
             }
+            if (state.toolMode == ChartToolMode.BROWSE) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (state.crosshairMagnetEnabled) WarnAmber.copy(alpha = 0.18f) else BgDark,
+                    border = BorderStroke(1.dp, if (state.crosshairMagnetEnabled) WarnAmber else BorderDark),
+                    modifier = Modifier.clickable { viewModel.toggleCrosshairMagnet() }
+                ) {
+                    Row(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (state.crosshairMagnetEnabled) "Mag: OHLC" else "Mag: Free",
+                            color = if (state.crosshairMagnetEnabled) WarnAmber else TextSec,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (state.crosshairMagnetEnabled) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                }
+            }
             Surface(
                 shape = RoundedCornerShape(6.dp),
                 color = BgDark,
@@ -387,12 +468,23 @@ fun ChartScreen(
                     Text("Captures (${state.capturedCount})", color = TextPri, fontSize = 11.sp)
                 }
             }
-            if (state.selection != null || state.pendingRangeStart != null) {
+            val showClear = ChartCrosshairMath.shouldShowClearButton(
+                hasSelection = state.selection != null,
+                hasPendingRange = state.pendingRangeStart != null,
+                hasCrosshair = state.crosshairOpenTimeMs != null
+            )
+            if (showClear) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
                     color = BearRed.copy(alpha = 0.15f),
                     border = BorderStroke(1.dp, BearRed.copy(alpha = 0.45f)),
-                    modifier = Modifier.clickable { viewModel.clearSelection() }
+                    modifier = Modifier.clickable {
+                        if (state.selection != null || state.pendingRangeStart != null) {
+                            viewModel.clearSelection()
+                        } else {
+                            viewModel.clearCrosshair()
+                        }
+                    }
                 ) {
                     Row(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Close, contentDescription = "Clear selection", tint = BearRed, modifier = Modifier.size(14.dp))

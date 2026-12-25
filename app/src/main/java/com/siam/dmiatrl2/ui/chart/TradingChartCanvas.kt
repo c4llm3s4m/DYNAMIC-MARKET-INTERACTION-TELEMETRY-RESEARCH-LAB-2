@@ -1,8 +1,11 @@
 package com.siam.dmiatrl2.ui.chart
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -21,6 +24,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -29,6 +33,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.siam.dmiatrl2.core.chart.ChartCrosshairMath
 import com.siam.dmiatrl2.core.chart.ChartSelection
 import com.siam.dmiatrl2.core.chart.OhlcvCandle
 import com.siam.dmiatrl2.core.chart.indicators.RavvBarOutput
@@ -68,7 +73,9 @@ private object ChartColors {
     val L3 = Color(0xFF0055FF)
     val CloudUp = Color(0x22FF0000)
     val CloudLo = Color(0x220055FF)
-    val Crosshair = Color(0xFF64748B)
+    val CrosshairLine = Color(0xCC94A3B8)
+    val CrosshairPillBg = Color(0xFF334155)
+    val CrosshairPillText = Color(0xFFFFFFFF)
     val Selection = Color(0xFF38BDF8)
     val RangeFill = Color(0x2238BDF8)
     val PendingAmber = Color(0xFFF59E0B)
@@ -81,17 +88,23 @@ private object ChartColors {
     val TsiDead = Color(0xFFEA3943)
 }
 
+private const val CROSSHAIR_LONG_PRESS_MS = 200L
+
 /**
  * Pure Jetpack Compose DPR-scaled multi-pane Canvas trading chart.
  * Supports smooth horizontal pan, pinch-to-zoom, left-edge load-more pagination,
- * crosshair readout, CANDLE/PRICE_LEVEL/RANGE selection, and independent RAVV/TSI/RIT overlays.
+ * TradingView-style crosshair scrubbing (long-press + drag, tap toggle, axis pills,
+ * free-Y / OHLC magnet), CANDLE/PRICE_LEVEL/RANGE selection, and independent
+ * RAVV/TSI/RIT overlays.
  */
 @Composable
 fun TradingChartCanvas(
     candles: List<OhlcvCandle>,
     pricePrecision: Int,
     toolMode: ChartToolMode,
-    crosshairIndex: Int?,
+    crosshairOpenTimeMs: Long?,
+    crosshairPrice: Double?,
+    crosshairMagnetEnabled: Boolean,
     selection: ChartSelection?,
     pendingRangeStart: Pair<Long, Double>?,
     ravvSeries: RavvSeriesResult?,
@@ -102,7 +115,7 @@ fun TradingChartCanvas(
     showRit: Boolean,
     onCandleTap: (Int) -> Unit,
     onPriceLevelTap: (Double, Int?) -> Unit,
-    onCrosshairChanged: (Int?) -> Unit,
+    onCrosshairChanged: (Long?, Double?) -> Unit,
     onRequestOlderHistory: () -> Unit,
     returnToLatestToken: Int = 0,
     countdownText: String? = null,
@@ -113,6 +126,16 @@ fun TradingChartCanvas(
     val density = LocalDensity.current
     val priceAxisW = with(density) { 64.dp.toPx() }
     val timeAxisH = with(density) { 20.dp.toPx() }
+    val crosshairStrokePx = with(density) { 1.dp.toPx() }
+    val crosshairDashPx = with(density) { 4.dp.toPx() }
+    val crosshairEffect = remember(crosshairDashPx) {
+        PathEffect.dashPathEffect(floatArrayOf(crosshairDashPx, crosshairDashPx))
+    }
+    val pillPadH = with(density) { 4.dp.toPx() }
+    val pillPadV = with(density) { 2.dp.toPx() }
+    val minBarPx = with(density) { 2.dp.toPx() }
+    val maxBarPx = with(density) { 28.dp.toPx() }
+
     var barWidthPx by remember { mutableFloatStateOf(with(density) { 7.dp.toPx() }) }
     var scrollRightOffsetBars by remember { mutableFloatStateOf(2f) } // bars of right padding
 
@@ -123,7 +146,7 @@ fun TradingChartCanvas(
         }
     }
 
-    // Reset right edge slightly when switching to a brand new smaller series
+    // Clamp scroll offset safely when switching to a smaller series
     LaunchedEffect(candles.size) {
         if (candles.isNotEmpty() && -scrollRightOffsetBars > candles.size) {
             scrollRightOffsetBars = 2f
@@ -133,11 +156,16 @@ fun TradingChartCanvas(
 
     val curCandles by rememberUpdatedState(candles)
     val curToolMode by rememberUpdatedState(toolMode)
+    val curCrosshairTs by rememberUpdatedState(crosshairOpenTimeMs)
+    val curMagnet by rememberUpdatedState(crosshairMagnetEnabled)
     val curOnCandleTap by rememberUpdatedState(onCandleTap)
     val curOnPriceTap by rememberUpdatedState(onPriceLevelTap)
     val curOnCrosshair by rememberUpdatedState(onCrosshairChanged)
     val curOnOlder by rememberUpdatedState(onRequestOlderHistory)
-    val lastPriceRange = remember { floatArrayOf(0f, 1f, 100f) } // minP, maxP, mainHeight
+    val curOnScrolledAway by rememberUpdatedState(onScrolledAwayChanged)
+
+    // Latest layout metrics shared cleanly with gesture handler: [minP, maxP, mainTop, mainH, usableH]
+    val layoutMetrics = remember { doubleArrayOf(0.0, 1.0, 0.0, 100.0, 100.0) }
 
     val axisStyle = remember {
         TextStyle(color = ChartColors.AxisText, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
@@ -145,54 +173,174 @@ fun TradingChartCanvas(
     val labelStyle = remember {
         TextStyle(color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold)
     }
+    val pillStyle = remember {
+        TextStyle(
+            color = ChartColors.CrosshairPillText,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            fontFamily = FontFamily.Monospace
+        )
+    }
     val timeFmt = remember {
         SimpleDateFormat("MM-dd HH:mm", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
     }
+    val reusableDate = remember { Date() }
 
     Canvas(
         modifier = modifier
             .fillMaxSize()
             .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    if (curCandles.isEmpty()) return@detectTransformGestures
-                    val oldBw = barWidthPx
-                    val newBw = (oldBw * zoom).coerceIn(4f, 64f)
-                    barWidthPx = newBw
-                    val deltaBars = pan.x / newBw
-                    // Dragging right (pan.x > 0) pulls older candles from the left,
-                    // moving the latest bar past plotW (negative scrollRightOffsetBars).
-                    val minOffset = -(curCandles.size - 5).coerceAtLeast(2).toFloat()
-                    scrollRightOffsetBars = (scrollRightOffsetBars - deltaBars).coerceIn(minOffset, 20f)
-                    onScrolledAwayChanged(scrollRightOffsetBars < -2.5f)
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val listAtDown = curCandles
+                    if (listAtDown.isEmpty()) return@awaitEachGesture
 
+                    val touchSlop = viewConfiguration.touchSlop
                     val plotW = (size.width - priceAxisW).coerceAtLeast(10f)
-                    val visibleCount = (plotW / newBw).toInt()
-                    val firstIdx = (curCandles.size - 1 + scrollRightOffsetBars).toInt() - visibleCount
-                    if (firstIdx <= 12) {
-                        curOnOlder()
+                    val usableH = layoutMetrics[4].toFloat().coerceAtLeast(60f)
+                    val mainTop = layoutMetrics[2].toFloat()
+                    val mainH = layoutMetrics[3].toFloat().coerceAtLeast(10f)
+
+                    fun emitCrosshairAt(pos: Offset) {
+                        val list = curCandles
+                        val idx = ChartCrosshairMath.mapTouchToCandleIndex(
+                            touchX = pos.x,
+                            touchY = pos.y,
+                            plotW = plotW,
+                            usableH = usableH,
+                            barWidthPx = barWidthPx,
+                            scrollRightOffsetBars = scrollRightOffsetBars,
+                            candleCount = list.size
+                        ) ?: return
+                        val c = list[idx]
+                        val price = ChartCrosshairMath.resolveCrosshairPrice(
+                            touchY = pos.y,
+                            mainTop = mainTop,
+                            mainH = mainH,
+                            minP = layoutMetrics[0],
+                            maxP = layoutMetrics[1],
+                            candle = c,
+                            magnetEnabled = curMagnet
+                        )
+                        curOnCrosshair(c.openTimeMs, price)
                     }
-                }
-            }
-            .pointerInput(Unit) {
-                detectTapGestures { pos ->
-                    val list = curCandles
-                    if (list.isEmpty()) return@detectTapGestures
-                    val plotW = (size.width - priceAxisW).coerceAtLeast(10f)
-                    if (pos.x > plotW) return@detectTapGestures
-                    val endIdxFloat = list.size - 1 + scrollRightOffsetBars
-                    val tappedIdx = kotlin.math.round(endIdxFloat - ((plotW - pos.x) / barWidthPx))
-                        .toInt()
-                        .coerceIn(0, list.lastIndex)
-                    val mainH = lastPriceRange[2]
-                    val minP = lastPriceRange[0].toDouble()
-                    val maxP = lastPriceRange[1].toDouble()
-                    if (curToolMode == ChartToolMode.PRICE_LEVEL && pos.y in 0f..mainH && maxP > minP) {
-                        val price = maxP - ((pos.y / mainH) * (maxP - minP))
-                        curOnPriceTap(price, tappedIdx)
-                    } else if (curToolMode == ChartToolMode.BROWSE) {
-                        curOnCrosshair(tappedIdx)
-                    } else {
-                        curOnCandleTap(tappedIdx)
+
+                    // Helper: apply pan/zoom deltas from current event
+                    fun handleTransform(panX: Float, zoom: Float) {
+                        val list = curCandles
+                        if (list.isEmpty()) return
+                        val newBw = (barWidthPx * zoom).coerceIn(minBarPx, maxBarPx)
+                        barWidthPx = newBw
+                        val deltaBars = panX / newBw
+                        val minOffset = -(list.size - 5).coerceAtLeast(2).toFloat()
+                        scrollRightOffsetBars = (scrollRightOffsetBars - deltaBars).coerceIn(minOffset, 20f)
+                        curOnScrolledAway(scrollRightOffsetBars < -2.5f)
+                        val visibleCount = (plotW / newBw).toInt()
+                        val firstIdx = (list.size - 1 + scrollRightOffsetBars).toInt() - visibleCount
+                        if (firstIdx <= 12) curOnOlder()
+                    }
+
+                    var isScrubbing = false
+                    var isTransforming = false
+                    var lastPos = down.position
+
+                    // Phase 1: wait up to 200ms for tap release, drag past slop, pinch, or long-press activation
+                    val phase1Result = withTimeoutOrNull(CROSSHAIR_LONG_PRESS_MS) {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val pressed = event.changes.filter { it.pressed }
+                            if (pressed.isEmpty()) {
+                                return@withTimeoutOrNull "TAP"
+                            }
+                            if (pressed.size >= 2) {
+                                isTransforming = true
+                                return@withTimeoutOrNull "TRANSFORM"
+                            }
+                            val change = pressed.first()
+                            lastPos = change.position
+                            val dist = (change.position - down.position).getDistance()
+                            if (dist > touchSlop) {
+                                isTransforming = true
+                                val pan = event.calculatePan()
+                                val zoom = event.calculateZoom()
+                                handleTransform(pan.x, zoom)
+                                if (change.positionChanged()) change.consume()
+                                return@withTimeoutOrNull "TRANSFORM"
+                            }
+                        }
+                    }
+
+                    if (phase1Result == "TAP") {
+                        // Single tap dispatch (ignores right price axis, bottom time axis, and far-right empty space)
+                        val list = curCandles
+                        val tappedIdx = ChartCrosshairMath.mapTouchToCandleIndex(
+                            touchX = down.position.x,
+                            touchY = down.position.y,
+                            plotW = plotW,
+                            usableH = usableH,
+                            barWidthPx = barWidthPx,
+                            scrollRightOffsetBars = scrollRightOffsetBars,
+                            candleCount = list.size
+                        )
+                        val minP = layoutMetrics[0]
+                        val maxP = layoutMetrics[1]
+                        if (curToolMode == ChartToolMode.PRICE_LEVEL) {
+                            if (down.position.x in 0f..plotW && down.position.y in mainTop..(mainTop + mainH) && maxP > minP) {
+                                val price = maxP - (((down.position.y - mainTop) / mainH) * (maxP - minP))
+                                curOnPriceTap(price, tappedIdx)
+                            }
+                        } else if (curToolMode == ChartToolMode.BROWSE) {
+                            if (tappedIdx != null) {
+                                val c = list[tappedIdx]
+                                if (curCrosshairTs == c.openTimeMs) {
+                                    // Tapping the same already-locked candle dismisses the crosshair cleanly
+                                    curOnCrosshair(null, null)
+                                } else {
+                                    emitCrosshairAt(down.position)
+                                }
+                            }
+                        } else if (tappedIdx != null) {
+                            curOnCandleTap(tappedIdx)
+                        }
+                        return@awaitEachGesture
+                    }
+
+                    // Timeout expired while finger still held down inside plot -> activate crosshair scrub in BROWSE mode
+                    if (phase1Result == null && curToolMode == ChartToolMode.BROWSE &&
+                        down.position.x in 0f..plotW && down.position.y in 0f..usableH
+                    ) {
+                        isScrubbing = true
+                        emitCrosshairAt(lastPos)
+                    } else if (phase1Result == null) {
+                        isTransforming = true
+                    }
+
+                    // Phase 2: continue scrubbing OR pan/zoom until all pointers lift
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+
+                        if (isScrubbing) {
+                            // If a second finger joins during scrub, smoothly switch to pinch-zoom
+                            if (pressed.size >= 2) {
+                                isScrubbing = false
+                                isTransforming = true
+                            } else {
+                                val change = pressed.first()
+                                lastPos = change.position
+                                emitCrosshairAt(lastPos)
+                                if (change.positionChanged()) change.consume()
+                            }
+                        }
+                        if (isTransforming) {
+                            val zoom = if (event.calculateCentroidSize(useCurrent = false) > 0f) {
+                                event.calculateZoom()
+                            } else 1f
+                            val pan = event.calculatePan()
+                            handleTransform(pan.x, zoom)
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
                     }
                 }
             }
@@ -253,9 +401,11 @@ fun TradingChartCanvas(
         val padP = (maxP - minP) * 0.08
         minP -= padP
         maxP += padP
-        lastPriceRange[0] = minP.toFloat()
-        lastPriceRange[1] = maxP.toFloat()
-        lastPriceRange[2] = mainH
+        layoutMetrics[0] = minP
+        layoutMetrics[1] = maxP
+        layoutMetrics[2] = mainTop.toDouble()
+        layoutMetrics[3] = mainH.toDouble()
+        layoutMetrics[4] = usableH.toDouble()
 
         fun yForPrice(p: Double): Float = mainTop + (((maxP - p) / (maxP - minP)) * mainH).toFloat()
 
@@ -270,35 +420,41 @@ fun TradingChartCanvas(
             drawText(res, topLeft = Offset(plotW + 4f, (y - res.size.height / 2f).coerceIn(0f, mainH - res.size.height)))
         }
 
-        // Clip ALL main-pane drawings (RAVV clouds/bands/labels, candles, range, price line) strictly inside main pane!
+        // Clip ALL main-pane drawings strictly inside main pane
         clipRect(left = 0f, top = mainTop, right = plotW, bottom = mainTop + mainH) {
-            // Range selection shaded box
+            // Range selection shaded box — culled cleanly when both endpoints fall off-screen on the same side
             if (selection is ChartSelection.RangeSelection) {
-                val sIdx = candles.indexOfFirst { it.openTimeMs >= selection.startTimestampMs }
-                val eIdx = candles.indexOfLast { it.openTimeMs <= selection.endTimestampMs }
-                if (sIdx >= 0 && eIdx >= sIdx) {
-                    val x1 = xForIndex(sIdx).coerceIn(0f, plotW)
-                    val x2 = xForIndex(eIdx).coerceIn(0f, plotW)
+                val bounds = ChartCrosshairMath.computeRangeVisibleBounds(
+                    candles = candles,
+                    startTimestampMs = selection.startTimestampMs,
+                    endTimestampMs = selection.endTimestampMs,
+                    plotW = plotW,
+                    xForIndex = ::xForIndex
+                )
+                if (bounds != null) {
+                    val (x1, x2) = bounds
                     drawRect(ChartColors.RangeFill, Offset(x1, mainTop), Size((x2 - x1).coerceAtLeast(2f), mainH))
-                    drawLine(ChartColors.Selection, Offset(x1, mainTop), Offset(x1, mainH), strokeWidth = 2f)
-                    drawLine(ChartColors.Selection, Offset(x2, mainTop), Offset(x2, mainH), strokeWidth = 2f)
+                    if (x1 > 0f) drawLine(ChartColors.Selection, Offset(x1, mainTop), Offset(x1, mainH), strokeWidth = 2f)
+                    if (x2 < plotW) drawLine(ChartColors.Selection, Offset(x2, mainTop), Offset(x2, mainH), strokeWidth = 2f)
                 }
             }
             if (pendingRangeStart != null) {
-                val pIdx = candles.indexOfFirst { it.openTimeMs == pendingRangeStart.first }
-                if (pIdx >= 0) {
+                val pIdx = ChartCrosshairMath.resolveCandleIndex(candles, pendingRangeStart.first)
+                if (pIdx != null) {
                     val x = xForIndex(pIdx)
-                    drawLine(
-                        ChartColors.PendingAmber,
-                        Offset(x, mainTop),
-                        Offset(x, mainH),
-                        strokeWidth = 2f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
-                    )
+                    if (x in 0f..plotW) {
+                        drawLine(
+                            ChartColors.PendingAmber,
+                            Offset(x, mainTop),
+                            Offset(x, mainH),
+                            strokeWidth = 2f,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f))
+                        )
+                    }
                 }
             }
 
-            // RAVV V1.2 clouds & lines (clamped cleanly so existing bars never vanish during a 1-bar recompute)
+            // RAVV V1.2 clouds & lines
             if (showRavv && ravvSeries != null && ravvSeries.bars.isNotEmpty()) {
                 val safeLast = minOf(lastVisibleIdx, ravvSeries.bars.lastIndex)
                 if (safeLast >= firstVisibleIdx) {
@@ -320,15 +476,11 @@ fun TradingChartCanvas(
                     RavvCandleColor.LOW_ADX_GRAY -> ChartColors.GrayLowAdx
                     null -> if (isBull) ChartColors.Bull else ChartColors.Bear
                 }
-
-                // Wick
                 drawLine(col, Offset(x, yForPrice(c.high)), Offset(x, yForPrice(c.low)), strokeWidth = 1.5f)
-                // Body
                 val yTop = min(yForPrice(c.open), yForPrice(c.close))
                 val yBot = max(yForPrice(c.open), yForPrice(c.close))
                 drawRect(col, Offset(x - bodyW / 2f, yTop), Size(bodyW, max(2f, yBot - yTop)))
 
-                // Highlight selected candle
                 if (selection is ChartSelection.CandleSelection && selection.openTimeMs == c.openTimeMs) {
                     drawRect(
                         color = ChartColors.Selection,
@@ -355,7 +507,7 @@ fun TradingChartCanvas(
             }
         }
 
-        // Volume histogram sub-pane (clipped strictly to volTop..volTop+volH)
+        // Volume histogram sub-pane
         clipRect(left = 0f, top = volTop, right = plotW, bottom = volTop + volH) {
             val bodyW = (barWidthPx * 0.68f).coerceAtLeast(2f)
             for (i in firstVisibleIdx..lastVisibleIdx) {
@@ -382,8 +534,8 @@ fun TradingChartCanvas(
                 color = lpColor.copy(alpha = 0.85f),
                 start = Offset(0f, lpY),
                 end = Offset(plotW, lpY),
-                strokeWidth = 1.5f,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f))
+                strokeWidth = crosshairStrokePx,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(crosshairDashPx * 1.3f, crosshairDashPx))
             )
             val priceRes = textMeasurer.measure(formatPriceShort(trailing.close, pricePrecision), labelStyle)
             val cdRes = countdownText?.takeIf { !trailing.isClosed && it.isNotBlank() }?.let {
@@ -406,7 +558,7 @@ fun TradingChartCanvas(
         drawLine(ChartColors.Divider, Offset(0f, volTop), Offset(totalW, volTop), strokeWidth = 1f)
         drawText(textMeasurer.measure("VOL", axisStyle), topLeft = Offset(6f, volTop + 2f))
 
-        // TSI Sub-pane (independent, clipped strictly)
+        // TSI Sub-pane
         if (showTsi) {
             val tsiH = usableH * subFrac
             clipRect(left = 0f, top = curSubTop, right = totalW, bottom = curSubTop + tsiH) {
@@ -415,7 +567,7 @@ fun TradingChartCanvas(
             curSubTop += tsiH
         }
 
-        // RIT (VALT Style) Sub-pane (independent, clipped strictly)
+        // RIT (VALT Style) Sub-pane
         if (showRit) {
             val ritH = usableH * subFrac
             clipRect(left = 0f, top = curSubTop, right = totalW, bottom = curSubTop + ritH) {
@@ -423,30 +575,78 @@ fun TradingChartCanvas(
             }
         }
 
-        // Crosshair vertical line
-        if (crosshairIndex != null && crosshairIndex in candles.indices) {
-            val cx = xForIndex(crosshairIndex)
-            drawLine(
-                ChartColors.Crosshair,
-                Offset(cx, 0f),
-                Offset(cx, usableH),
-                strokeWidth = 1f,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 5f))
-            )
-        }
-
-        // Time axis labels
+        // Time axis baseline & labels (drawn BEFORE crosshair timestamp pill so pill sits crisply on top)
         drawLine(ChartColors.Divider, Offset(0f, usableH), Offset(totalW, usableH), strokeWidth = 1f)
         val stride = max(1, (visibleBars / 4f).toInt())
         var idx = firstVisibleIdx
         while (idx <= lastVisibleIdx) {
             val x = xForIndex(idx)
             if (x in 24f..(plotW - 40f)) {
-                val lbl = timeFmt.format(Date(candles[idx].openTimeMs))
+                reusableDate.time = candles[idx].openTimeMs
+                val lbl = timeFmt.format(reusableDate)
                 val res = textMeasurer.measure(lbl, axisStyle)
                 drawText(res, topLeft = Offset(x - res.size.width / 2f, usableH + 4f))
             }
             idx += stride
+        }
+
+        // Crosshair vertical & horizontal dashed lines + right-axis price pill + bottom-axis UTC pill
+        val chIdx = ChartCrosshairMath.resolveCandleIndex(candles, crosshairOpenTimeMs)
+        if (chIdx != null) {
+            val cx = xForIndex(chIdx)
+            val chCandle = candles[chIdx]
+            val chP = crosshairPrice?.takeIf { it.isFinite() && it > 0.0 } ?: chCandle.close
+
+            // Vertical line strictly clipped to 0f..plotW across all panes
+            clipRect(left = 0f, top = 0f, right = plotW, bottom = usableH) {
+                drawLine(
+                    color = ChartColors.CrosshairLine,
+                    start = Offset(cx, 0f),
+                    end = Offset(cx, usableH),
+                    strokeWidth = crosshairStrokePx,
+                    pathEffect = crosshairEffect
+                )
+            }
+
+            // Horizontal line strictly clipped to main price pane
+            if (chP in minP..maxP) {
+                val cy = yForPrice(chP)
+                clipRect(left = 0f, top = mainTop, right = plotW, bottom = mainTop + mainH) {
+                    drawLine(
+                        color = ChartColors.CrosshairLine,
+                        start = Offset(0f, cy),
+                        end = Offset(plotW, cy),
+                        strokeWidth = crosshairStrokePx,
+                        pathEffect = crosshairEffect
+                    )
+                }
+                // Right-axis price pill (distinct neutral slate bg, clamped inside main pane)
+                val pRes = textMeasurer.measure(formatPriceShort(chP, pricePrecision), pillStyle)
+                val pillH = pRes.size.height + pillPadV * 2f
+                val pillTop = (cy - pillH / 2f).coerceIn(mainTop, (mainTop + mainH - pillH).coerceAtLeast(mainTop))
+                drawRect(
+                    color = ChartColors.CrosshairPillBg,
+                    topLeft = Offset(plotW + 1f, pillTop),
+                    size = Size(priceAxisW - 2f, pillH)
+                )
+                drawText(pRes, topLeft = Offset(plotW + pillPadH, pillTop + pillPadV))
+            }
+
+            // Bottom-axis UTC timestamp pill (shown only while vertical line is inside plotW)
+            if (cx in 0f..plotW) {
+                reusableDate.time = chCandle.openTimeMs
+                val tRes = textMeasurer.measure(timeFmt.format(reusableDate), pillStyle)
+                val tPillW = tRes.size.width + pillPadH * 2f
+                val tPillH = tRes.size.height + pillPadV * 2f
+                val tPillLeft = (cx - tPillW / 2f).coerceIn(0f, (plotW - tPillW).coerceAtLeast(0f))
+                val tPillTop = (usableH + 1f).coerceAtMost((totalH - tPillH).coerceAtLeast(0f))
+                drawRect(
+                    color = ChartColors.CrosshairPillBg,
+                    topLeft = Offset(tPillLeft, tPillTop),
+                    size = Size(tPillW, tPillH)
+                )
+                drawText(tRes, topLeft = Offset(tPillLeft + pillPadH, tPillTop + pillPadV))
+            }
         }
     }
 }
@@ -460,7 +660,6 @@ private fun DrawScope.drawRavvOverlay(
     textMeasurer: androidx.compose.ui.text.TextMeasurer,
     labelStyle: TextStyle
 ) {
-    // Cloud fill between upper1..upper3 and lower1..lower3
     var i = start
     while (i < end) {
         val a = bars[i]
