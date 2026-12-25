@@ -59,6 +59,7 @@ class SqliteChartStore(context: Context) :
                 close REAL NOT NULL,
                 volume REAL NOT NULL,
                 is_closed INTEGER NOT NULL,
+                taker_buy_base_volume REAL,
                 PRIMARY KEY (symbol, timeframe, open_time_ms)
             ) WITHOUT ROWID
             """.trimIndent()
@@ -92,6 +93,25 @@ class SqliteChartStore(context: Context) :
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 2) {
+            ensureTakerBuyColumn(db)
+        }
+    }
+
+    /** Safely adds nullable `taker_buy_base_volume` column to pre-v2 `candles` tables without dropping rows. */
+    private fun ensureTakerBuyColumn(db: SQLiteDatabase) {
+        var hasColumn = false
+        db.rawQuery("PRAGMA table_info($TABLE_CANDLES)", null).use { c ->
+            while (c.moveToNext()) {
+                if (c.getString(1) == COL_TAKER_BUY_BASE_VOL) {
+                    hasColumn = true
+                    break
+                }
+            }
+        }
+        if (!hasColumn) {
+            db.execSQL("ALTER TABLE $TABLE_CANDLES ADD COLUMN $COL_TAKER_BUY_BASE_VOL REAL")
+        }
     }
 
     suspend fun upsertCandles(
@@ -108,8 +128,8 @@ class SqliteChartStore(context: Context) :
                 """
                 INSERT OR REPLACE INTO $TABLE_CANDLES (
                     symbol, timeframe, open_time_ms, close_time_ms,
-                    open, high, low, close, volume, is_closed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    open, high, low, close, volume, is_closed, $COL_TAKER_BUY_BASE_VOL
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent()
             )
             for (c in candles) {
@@ -125,6 +145,12 @@ class SqliteChartStore(context: Context) :
                 stmt.bindDouble(8, c.close)
                 stmt.bindDouble(9, c.volume)
                 stmt.bindLong(10, if (c.isClosed) 1L else 0L)
+                val takerBuy = c.takerBuyBaseVolume
+                if (takerBuy != null && takerBuy.isFinite() && takerBuy >= 0.0) {
+                    stmt.bindDouble(11, takerBuy)
+                } else {
+                    stmt.bindNull(11)
+                }
                 stmt.executeInsert()
             }
             stmt.close()
@@ -143,7 +169,7 @@ class SqliteChartStore(context: Context) :
         val out = ArrayList<OhlcvCandle>()
         readableDatabase.rawQuery(
             """
-            SELECT open_time_ms, close_time_ms, open, high, low, close, volume, is_closed
+            SELECT open_time_ms, close_time_ms, open, high, low, close, volume, is_closed, $COL_TAKER_BUY_BASE_VOL
             FROM $TABLE_CANDLES
             WHERE symbol = ? AND timeframe = ?
             ORDER BY open_time_ms DESC
@@ -152,6 +178,7 @@ class SqliteChartStore(context: Context) :
             arrayOf(sym, timeframe.apiValue, limit.coerceIn(1, 2_000).toString())
         ).use { c ->
             while (c.moveToNext()) {
+                val takerBuy = if (c.isNull(8)) null else c.getDouble(8).takeIf { it.isFinite() && it >= 0.0 }
                 out.add(
                     OhlcvCandle(
                         openTimeMs = c.getLong(0),
@@ -161,7 +188,8 @@ class SqliteChartStore(context: Context) :
                         low = c.getDouble(4),
                         close = c.getDouble(5),
                         volume = c.getDouble(6),
-                        isClosed = c.getLong(7) != 0L
+                        isClosed = c.getLong(7) != 0L,
+                        takerBuyBaseVolume = takerBuy
                     )
                 )
             }
@@ -287,9 +315,10 @@ class SqliteChartStore(context: Context) :
         }
 
     companion object {
-        private const val DB_NAME = "dmiatrl2_chart.db"
-        private const val DB_VERSION = 1
-        private const val TABLE_CANDLES = "candles"
+        const val DB_NAME = "dmiatrl2_chart.db"
+        const val DB_VERSION = 2
+        const val TABLE_CANDLES = "candles"
+        const val COL_TAKER_BUY_BASE_VOL = "taker_buy_base_volume"
         private const val TABLE_OI = "oi_samples"
         private const val TABLE_CHART_OBS = "chart_observations"
     }

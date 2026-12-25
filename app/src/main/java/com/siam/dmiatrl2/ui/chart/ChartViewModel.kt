@@ -383,7 +383,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
 
         localEngineJob = viewModelScope.launch {
             try {
-                val (premium, topTrader, globalLs, oiSamples) = coroutineScope {
+                val (premium, topTrader, globalLs, oiSamples, ticker24h) = coroutineScope {
                     val premDef = async(Dispatchers.IO) { runCatching { api.fetchPremiumIndex(symbol) }.getOrNull() }
                     val topDef = async(Dispatchers.IO) { runCatching { api.fetchTopTraderPositionRatio(symbol, timeframe, limit = 30) }.getOrDefault(emptyList()) }
                     val glsDef = async(Dispatchers.IO) { runCatching { api.fetchGlobalLongShortRatio(symbol, timeframe, limit = 30) }.getOrDefault(emptyList()) }
@@ -395,7 +395,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                             runCatching { api.fetchOpenInterestHist(symbol, timeframe, limit = 60) }.getOrDefault(emptyList())
                         }
                     }
-                    Quad(premDef.await(), topDef.await(), glsDef.await(), oiDef.await())
+                    val t24Def = async(Dispatchers.IO) { runCatching { api.fetchTicker24h(symbol) }.getOrNull() }
+                    Quint(premDef.await(), topDef.await(), glsDef.await(), oiDef.await(), t24Def.await())
                 }
                 val (engineKlines, hasTaker) = LocalTelemetryEvaluator.toEngineKlines(candles)
                 val livePrice = candles.last().close
@@ -410,6 +411,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                     globalLongShort = globalLs,
                     premiumIndex = premium,
                     liveOpenInterest = state.oiCoverage.liveSample?.openInterestContracts ?: oiSamples.lastOrNull()?.openInterestContracts,
+                    priceChange24hPct = ticker24h?.priceChangePct ?: 0.0,
+                    quoteVolume24h = ticker24h?.quoteVolume24h ?: 0.0,
                     moveMode = ValtMoveMode.FULL_CANDLE,
                     nowMs = nowMs
                 )
@@ -445,7 +448,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+    private data class Quint<A, B, C, D, E>(val first: A, val second: B, val third: C, val fourth: D, val fifth: E)
 
     fun dismissTelemetryInspector() {
         _uiState.update { it.copy(showTelemetryDialog = false) }

@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.siam.dmiatrl2.core.engine.PersistedEngineState
 import com.siam.dmiatrl2.core.rules.ResearchRule
 import com.siam.dmiatrl2.core.rules.RuleJsonCodec
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
@@ -13,10 +14,11 @@ import kotlinx.serialization.json.Json
 
 /**
  * WAL SQLite store for DMIATRL2 canonical rules, immutable rule revisions,
- * recorded observation events/trajectories, outcomes, and imported ML Harvest snapshots.
+ * recorded observation events/trajectories, forward outcomes, engine hysteresis state,
+ * and imported/local ML Harvest snapshots.
  */
-class SqliteResearchStore(context: Context) : SQLiteOpenHelper(
-    context.applicationContext,
+class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
+    appContext.applicationContext,
     DB_NAME,
     null,
     DB_VERSION
@@ -73,6 +75,28 @@ class SqliteResearchStore(context: Context) : SQLiteOpenHelper(
                 bar_close_ms INTEGER NOT NULL,
                 provenance TEXT NOT NULL,
                 snapshot_json TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS tracked_outcomes (
+                outcome_id TEXT PRIMARY KEY,
+                event_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                triggered_at_ms INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                outcome_json TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS engine_state (
+                state_key TEXT PRIMARY KEY,
+                saved_at_ms INTEGER NOT NULL,
+                state_json TEXT NOT NULL
             )
             """.trimIndent()
         )
@@ -165,7 +189,7 @@ class SqliteResearchStore(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    suspend fun loadEvents(limit: Int = 100): List<RecordedObservationEvent> = withContext(Dispatchers.IO) {
+    suspend fun loadEvents(limit: Int = 200): List<RecordedObservationEvent> = withContext(Dispatchers.IO) {
         val out = ArrayList<RecordedObservationEvent>()
         readableDatabase.rawQuery(
             "SELECT event_json FROM observation_events ORDER BY trigger_ts_ms DESC LIMIT ?",
@@ -174,6 +198,47 @@ class SqliteResearchStore(context: Context) : SQLiteOpenHelper(
             while (c.moveToNext()) {
                 runCatching {
                     json.decodeFromString(RecordedObservationEvent.serializer(), c.getString(0))
+                }.getOrNull()?.let(out::add)
+            }
+        }
+        out
+    }
+
+    suspend fun upsertOutcomes(outcomes: List<TrackedOutcome>) = withContext(Dispatchers.IO) {
+        if (outcomes.isEmpty()) return@withContext
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (o in outcomes) {
+                db.insertWithOnConflict(
+                    "tracked_outcomes", null,
+                    ContentValues().apply {
+                        put("outcome_id", o.outcomeId)
+                        put("event_id", o.eventId)
+                        put("symbol", o.symbol)
+                        put("timeframe", o.timeframe.apiValue)
+                        put("triggered_at_ms", o.triggeredAtMs)
+                        put("status", o.status.name)
+                        put("outcome_json", json.encodeToString(TrackedOutcome.serializer(), o))
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun loadOutcomes(limit: Int = 200): List<TrackedOutcome> = withContext(Dispatchers.IO) {
+        val out = ArrayList<TrackedOutcome>()
+        readableDatabase.rawQuery(
+            "SELECT outcome_json FROM tracked_outcomes ORDER BY triggered_at_ms DESC LIMIT ?",
+            arrayOf(limit.coerceIn(1, 500).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    json.decodeFromString(TrackedOutcome.serializer(), c.getString(0))
                 }.getOrNull()?.let(out::add)
             }
         }
@@ -210,8 +275,55 @@ class SqliteResearchStore(context: Context) : SQLiteOpenHelper(
         out
     }
 
+    suspend fun saveEngineState(state: PersistedEngineState) = withContext(Dispatchers.IO) {
+        writableDatabase.insertWithOnConflict(
+            "engine_state", null,
+            ContentValues().apply {
+                put("state_key", KEY_V5_ENGINE)
+                put("saved_at_ms", state.savedAtMs)
+                put("state_json", json.encodeToString(PersistedEngineState.serializer(), state))
+            },
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    suspend fun loadEngineState(): PersistedEngineState? = withContext(Dispatchers.IO) {
+        readableDatabase.rawQuery(
+            "SELECT state_json FROM engine_state WHERE state_key = ?",
+            arrayOf(KEY_V5_ENGINE)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                runCatching {
+                    json.decodeFromString(PersistedEngineState.serializer(), c.getString(0))
+                }.getOrNull()
+            } else null
+        }
+    }
+
+    /** Deletes events, outcomes, and snapshots strictly older than [cutoffMs]. Never deletes saved rules. */
+    suspend fun pruneOlderThan(cutoffMs: Long): Int = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        var removed = 0
+        db.beginTransaction()
+        try {
+            removed += db.delete("observation_events", "trigger_ts_ms < ?", arrayOf(cutoffMs.toString()))
+            removed += db.delete("tracked_outcomes", "triggered_at_ms < ?", arrayOf(cutoffMs.toString()))
+            removed += db.delete("imported_snapshots", "bar_close_ms < ?", arrayOf(cutoffMs.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        removed
+    }
+
+    fun dbSizeBytes(): Long {
+        val f = appContext.getDatabasePath(DB_NAME)
+        return if (f.exists()) f.length() else 0L
+    }
+
     companion object {
         const val DB_NAME = "dmiatrl2_research.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
+        private const val KEY_V5_ENGINE = "v5_engine_state"
     }
 }

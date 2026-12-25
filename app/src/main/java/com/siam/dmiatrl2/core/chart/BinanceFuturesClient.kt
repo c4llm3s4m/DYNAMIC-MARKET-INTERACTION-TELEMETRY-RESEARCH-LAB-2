@@ -2,6 +2,7 @@ package com.siam.dmiatrl2.core.chart
 
 import com.siam.dmiatrl2.core.engine.EnginePremiumIndex
 import com.siam.dmiatrl2.core.engine.EngineRatioPoint
+import com.siam.dmiatrl2.core.engine.EngineTicker24h
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -83,6 +84,15 @@ object BinanceParsers {
         val longAccount: String = "0.5",
         val shortAccount: String = "0.5",
         val timestamp: Long = 0L
+    )
+
+    @Serializable
+    private data class Ticker24hDto(
+        val symbol: String = "",
+        val priceChangePercent: String = "0",
+        val lastPrice: String = "0",
+        val quoteVolume: String = "0",
+        val closeTime: Long = 0L
     )
 
     fun parseRestKlines(
@@ -215,6 +225,21 @@ object BinanceParsers {
                 longShortRatio = ratio
             )
         }.sortedBy { it.timestampMs }
+    }
+
+    fun parseTicker24h(body: String, fallbackSymbol: String): EngineTicker24h? {
+        val dto = runCatching { json.decodeFromString<Ticker24hDto>(body) }.getOrNull()
+            ?: return null
+        val chg = dto.priceChangePercent.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+        val qv = dto.quoteVolume.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 } ?: return null
+        val last = dto.lastPrice.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+        return EngineTicker24h(
+            symbol = dto.symbol.ifEmpty { fallbackSymbol }.uppercase(),
+            priceChangePct = chg,
+            quoteVolume24h = qv,
+            lastPrice = last,
+            closeTimeMs = dto.closeTime
+        )
     }
 
     private fun fallbackTickSize(precision: Int): Double {
@@ -396,6 +421,13 @@ class BinanceFuturesClient(
             "$baseUrl/futures/data/globalLongShortAccountRatio?symbol=$safeSym&period=$period&limit=$safeLimit"
         )
         return BinanceParsers.parseRatioPoints(body)
+    }
+
+    /** `/fapi/v1/ticker/24hr` — 24h price change % and quote volume for `LocalEvaluationInput`. */
+    suspend fun fetchTicker24h(symbol: String): EngineTicker24h? {
+        val safeSym = symbol.trim().uppercase()
+        val body = executeGet("$baseUrl/fapi/v1/ticker/24hr?symbol=$safeSym")
+        return BinanceParsers.parseTicker24h(body, safeSym)
     }
 
     private suspend fun executeGet(url: String): String = withContext(Dispatchers.IO) {

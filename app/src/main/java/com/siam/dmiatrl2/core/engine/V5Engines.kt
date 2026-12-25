@@ -537,6 +537,35 @@ class StageHysteresisTracker {
     @Synchronized fun clear() = states.clear()
 
     @Synchronized
+    fun exportStates(): List<PersistedHysteresisEntry> = states.entries.map { (key, st) ->
+        PersistedHysteresisEntry(
+            symbol = key.first,
+            timeframe = key.second,
+            confirmedStage = st.confirmedStage,
+            confirmedBearSubStage = st.confirmedBearSubStage.name,
+            pendingStage = st.pendingStage,
+            pendingBearSubStage = st.pendingBearSubStage?.name,
+            pendingCount = st.pendingCount
+        )
+    }
+
+    @Synchronized
+    fun restoreStates(entries: List<PersistedHysteresisEntry>) {
+        states.clear()
+        for (e in entries) {
+            val confirmedSub = runCatching { BearSubStage.valueOf(e.confirmedBearSubStage) }.getOrDefault(BearSubStage.NONE)
+            val pendingSub = e.pendingBearSubStage?.let { runCatching { BearSubStage.valueOf(it) }.getOrNull() }
+            states[e.symbol to e.timeframe] = StageHysteresisState(
+                confirmedStage = e.confirmedStage,
+                confirmedBearSubStage = confirmedSub,
+                pendingStage = e.pendingStage,
+                pendingBearSubStage = pendingSub,
+                pendingCount = e.pendingCount
+            )
+        }
+    }
+
+    @Synchronized
     fun update(symbol: String, tf: String, rawStage: String, crowd: Int, trade: Int, tier: String, price: Double, nowMs: Long): Pair<StageHysteresisState, StageTransitionEvent?> {
         val key = symbol to tf
         val rawSub = if (rawStage == "EARLY / ESTABLISHED BEAR") (if (crowd < 40) BearSubStage.EARLY_BEAR else BearSubStage.ESTABLISHED_BEAR) else BearSubStage.NONE

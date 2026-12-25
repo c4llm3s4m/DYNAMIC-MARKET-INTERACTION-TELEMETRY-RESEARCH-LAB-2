@@ -4,15 +4,28 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.siam.dmiatrl2.core.chart.BinanceFuturesClient
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.engine.PersistedEngineState
+import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
+import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
 import com.siam.dmiatrl2.core.harvester.AllowedExportType
+import com.siam.dmiatrl2.core.harvester.BoundedRecordingConfig
+import com.siam.dmiatrl2.core.harvester.HarvestAppendResult
+import com.siam.dmiatrl2.core.harvester.LocalMarketScheduler
+import com.siam.dmiatrl2.core.harvester.LocalMlHarvestStore
+import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
 import com.siam.dmiatrl2.core.harvester.ResearchFilterState
 import com.siam.dmiatrl2.core.harvester.RestrictedExporter
 import com.siam.dmiatrl2.core.harvester.ScannerHarvesterMapper
+import com.siam.dmiatrl2.core.harvester.SchedulerState
 import com.siam.dmiatrl2.core.harvester.SqliteResearchStore
+import com.siam.dmiatrl2.core.harvester.StoragePolicyGuard
+import com.siam.dmiatrl2.core.harvester.StorageUsageSummary
 import com.siam.dmiatrl2.core.harvester.TrackedOutcome
 import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
+import java.io.File
 import com.siam.dmiatrl2.core.rules.AuthoringPath
 import com.siam.dmiatrl2.core.rules.ConditionOp
 import com.siam.dmiatrl2.core.rules.EvaluationSource
@@ -83,6 +96,8 @@ data class RuleStudioUiState(
     val lastEvaluationReport: RuleEvaluationRunReport? = null,
     val eventsFilter: ResearchFilterState = ResearchFilterState(),
     val outcomesFilter: ResearchFilterState = ResearchFilterState(),
+    val scheduler: SchedulerState = SchedulerState(),
+    val storageSummary: StorageUsageSummary = StorageUsageSummary(),
     val isBusy: Boolean = false,
     val notice: String? = null,
     val allowedExportTypes: List<AllowedExportType> = RestrictedExporter.allowedTypes
@@ -92,16 +107,144 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     private val ipcClient = AndroidScannerTelemetryClient(application)
     private val researchStore = SqliteResearchStore(application)
     private val importer = StreamingMlHarvestImporter()
+    private val recordingConfig = BoundedRecordingConfig()
+    private val binanceApi = BinanceFuturesClient()
+    private val historyBuffer = TelemetryHistoryBuffer()
+    private val hysteresisTracker = StageHysteresisTracker()
+    private val eventRecorder = LocalRuleEventRecorder(recordingConfig)
+    private val mlHarvestStore = LocalMlHarvestStore(
+        archiveDir = File(application.filesDir, "ml_harvest_archives"),
+        config = recordingConfig
+    )
+    private val scheduler = LocalMarketScheduler(
+        scope = viewModelScope,
+        api = binanceApi,
+        historyBuffer = historyBuffer,
+        hysteresisTracker = hysteresisTracker,
+        onSnapshotProduced = ::handleLocalSnapshot,
+        onCycleCompleted = { persistEngineState() }
+    )
 
     private val _uiState = MutableStateFlow(RuleStudioUiState())
     val uiState: StateFlow<RuleStudioUiState> = _uiState.asStateFlow()
 
     init {
         viewModelScope.launch {
+            scheduler.state.collect { schState ->
+                _uiState.update { st ->
+                    val mergedLive = if (schState.latestSnapshots.isEmpty()) st.liveSnapshots
+                    else (schState.latestSnapshots + st.liveSnapshots)
+                        .distinctBy { "${it.symbol}|${it.timeframe}|${it.provenance.name}" }
+                    st.copy(scheduler = schState, liveSnapshots = mergedLive)
+                }
+            }
+        }
+        viewModelScope.launch {
             val rules = researchStore.loadRules()
             val events = researchStore.loadEvents()
+            val outcomes = researchStore.loadOutcomes()
             val snaps = researchStore.loadSnapshots()
-            _uiState.update { it.copy(rules = rules, events = events, importedSnapshots = snaps) }
+            researchStore.loadEngineState()?.let { persisted ->
+                hysteresisTracker.restoreStates(persisted.hysteresis)
+                historyBuffer.restoreOiStreaks(persisted.oiStreaks)
+            }
+            val storage = withContext(Dispatchers.IO) {
+                mlHarvestStore.storageSummary(researchStore.dbSizeBytes())
+            }
+            _uiState.update {
+                it.copy(
+                    rules = rules,
+                    events = events,
+                    outcomes = outcomes,
+                    importedSnapshots = snaps,
+                    storageSummary = storage
+                )
+            }
+        }
+    }
+
+    fun startScheduler() = scheduler.start()
+    fun pauseScheduler() = scheduler.pause()
+    fun scanOnce() = scheduler.scanOnce()
+    fun toggleSchedulerTimeframe(tf: ChartTimeframe) = scheduler.toggleTimeframe(tf)
+    fun setWatchlistFromCsv(raw: String) {
+        val list = raw.split(',', ' ', '\n', '\t')
+        scheduler.setWatchlist(list)
+    }
+
+    fun latestLocalSnapshotFor(symbol: String, tf: ChartTimeframe): TelemetrySnapshot? =
+        scheduler.latestSnapshotFor(symbol, tf)
+
+    private suspend fun handleLocalSnapshot(snapshot: TelemetrySnapshot) {
+        val enabledRules = _uiState.value.rules.filter { it.enabled }
+        val step = eventRecorder.onSnapshot(snapshot, enabledRules)
+        if (step.updatedEvents.isNotEmpty()) {
+            researchStore.upsertEvents(step.updatedEvents)
+        }
+        if (step.updatedOutcomes.isNotEmpty()) {
+            researchStore.upsertOutcomes(step.updatedOutcomes)
+        }
+        // Persist compact snapshot + daily UTC archive with minFreeSpaceMb guard
+        researchStore.upsertSnapshot(snapshot)
+        val appendRes = withContext(Dispatchers.IO) { mlHarvestStore.appendSnapshot(snapshot) }
+        val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
+        val events = researchStore.loadEvents()
+        val outcomes = mergeOutcomes(researchStore.loadOutcomes(), _uiState.value.outcomes)
+        val snaps = researchStore.loadSnapshots()
+        _uiState.update {
+            it.copy(
+                events = events,
+                outcomes = outcomes,
+                importedSnapshots = snaps,
+                storageSummary = storage,
+                notice = when {
+                    appendRes is HarvestAppendResult.BlockedLowSpace ->
+                        "Harvest write blocked: ${appendRes.freeMb} MB free (< ${appendRes.requiredMb} MB min)."
+                    step.newlyTriggeredCount > 0 ->
+                        "Local rule triggered ${step.newlyTriggeredCount} event(s) on ${snapshot.symbol} ${snapshot.timeframe}!"
+                    else -> it.notice
+                }
+            )
+        }
+    }
+
+    private suspend fun persistEngineState() {
+        val state = PersistedEngineState(
+            hysteresis = hysteresisTracker.exportStates(),
+            oiStreaks = historyBuffer.exportOiStreaks(),
+            savedAtMs = System.currentTimeMillis()
+        )
+        researchStore.saveEngineState(state)
+    }
+
+    private fun mergeOutcomes(primary: List<TrackedOutcome>, secondary: List<TrackedOutcome>): List<TrackedOutcome> {
+        val byId = LinkedHashMap<String, TrackedOutcome>()
+        for (o in primary) byId[o.outcomeId] = o
+        for (o in secondary) if (o.outcomeId !in byId) byId[o.outcomeId] = o
+        return byId.values.sortedByDescending { it.triggeredAtMs }
+    }
+
+    fun pruneOldData() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val now = System.currentTimeMillis()
+            val cutoff = StoragePolicyGuard.retentionCutoffMs(now, recordingConfig)
+            val deletedFiles = withContext(Dispatchers.IO) { mlHarvestStore.pruneExpiredArchives(now) }
+            val deletedRows = researchStore.pruneOlderThan(cutoff)
+            val events = researchStore.loadEvents()
+            val outcomes = researchStore.loadOutcomes()
+            val snaps = researchStore.loadSnapshots()
+            val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    events = events,
+                    outcomes = outcomes,
+                    importedSnapshots = snaps,
+                    storageSummary = storage,
+                    notice = "Pruned $deletedFiles archive(s) & $deletedRows DB row(s) older than ${recordingConfig.retentionDays}d."
+                )
+            }
         }
     }
 
@@ -525,18 +668,20 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 researchStore.upsertEvents(mappedEvents)
             }
             val outRes = ipcClient.fetchOutcomesCsv(TelemetryQuery(limit = 100))
-            val outcomes = (outRes as? IpcReadResult.Success)?.data?.let {
+            val ipcOutcomes = (outRes as? IpcReadResult.Success)?.data?.let {
                 ScannerHarvesterMapper.parseOutcomesCsv(it)
             }.orEmpty()
-
+            val localOutcomes = researchStore.loadOutcomes()
             val persistedEvents = researchStore.loadEvents()
-            _uiState.update {
-                it.copy(
+            _uiState.update { st ->
+                val mergedSnaps = (st.scheduler.latestSnapshots + liveSnaps)
+                    .distinctBy { "${it.symbol}|${it.timeframe}|${it.provenance.name}" }
+                st.copy(
                     ipcHealth = healthStatus,
                     healthDto = healthDto,
-                    liveSnapshots = liveSnaps,
+                    liveSnapshots = mergedSnaps,
                     events = persistedEvents,
-                    outcomes = outcomes,
+                    outcomes = mergeOutcomes(localOutcomes, ipcOutcomes),
                     isBusy = false
                 )
             }
@@ -648,6 +793,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
+        scheduler.pause()
         researchStore.close()
         super.onCleared()
     }

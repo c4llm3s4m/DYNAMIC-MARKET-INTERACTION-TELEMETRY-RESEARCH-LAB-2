@@ -218,7 +218,109 @@ fun RuleStudioSheet(
 
 @Composable
 private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+    var watchlistInput by remember(state.scheduler.watchlist) {
+        mutableStateOf(state.scheduler.watchlist.joinToString(", "))
+    }
     Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Local multi-timeframe scheduler control bar (foreground-scoped, manual Start/Pause/Scan Once)
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = PanelDark,
+            border = BorderStroke(1.dp, if (state.scheduler.isRunning) BullGreen else BorderDark),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        "Local Scanner",
+                        color = if (state.scheduler.isRunning) BullGreen else AccentCyan,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        state.scheduler.statusNote,
+                        color = TextSec,
+                        fontSize = 9.sp,
+                        maxLines = 1
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            if (state.scheduler.isRunning) viewModel.pauseScheduler()
+                            else {
+                                viewModel.setWatchlistFromCsv(watchlistInput)
+                                viewModel.startScheduler()
+                            }
+                        }
+                    ) {
+                        Text(if (state.scheduler.isRunning) "Pause" else "Start", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = {
+                        viewModel.setWatchlistFromCsv(watchlistInput)
+                        viewModel.scanOnce()
+                    }) {
+                        Text("Scan Once", fontSize = 11.sp, color = BullGreen)
+                    }
+                    listOf(ChartTimeframe.M1, ChartTimeframe.M5, ChartTimeframe.M15, ChartTimeframe.H1).forEach { tf ->
+                        val active = tf in state.scheduler.timeframes
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (active) AccentCyan.copy(alpha = 0.2f) else BgDark,
+                            border = BorderStroke(1.dp, if (active) AccentCyan else BorderDark),
+                            modifier = Modifier.clickable { viewModel.toggleSchedulerTimeframe(tf) }
+                        ) {
+                            Text(
+                                tf.label,
+                                color = if (active) AccentCyan else TextSec,
+                                fontSize = 10.sp,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = watchlistInput,
+                    onValueChange = { watchlistInput = it },
+                    label = { Text("Watchlist (comma-separated)", fontSize = 10.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (state.scheduler.latestSnapshots.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.scheduler.latestSnapshots.take(8).forEach { snap ->
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = BgDark,
+                                border = BorderStroke(1.dp, BullGreen.copy(alpha = 0.5f)),
+                                modifier = Modifier.clickable { viewModel.seedMethod3FromSnapshot(snap) }
+                            ) {
+                                Text(
+                                    "${snap.symbol.removeSuffix("USDT")} ${snap.timeframe} · S${snap.numericValues["STRUCT"]?.toInt() ?: "-"} T${snap.numericValues["TACT"]?.toInt() ?: "-"}",
+                                    color = BullGreen,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Authoring mode buttons
         Row(
             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -636,8 +738,10 @@ private fun OutcomesTabContent(state: RuleStudioUiState, viewModel: RuleStudioVi
                             if (o.missingFields.isNotEmpty()) {
                                 Text("Missing: ${o.missingFields.joinToString(", ")}", color = WarnAmber, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                             }
+                            val provLabel = linkedTraj?.provenance?.label
+                                ?: if (o.outcomeId.startsWith("out-local-")) "Local Engine" else "Scanner IPC Live"
                             Text(
-                                if (linkedTraj != null) "Tap to open trajectory (${linkedTraj.points.size} pts)" else "Tap to seed Method 3 from matching snapshot",
+                                "$provLabel · " + if (linkedTraj != null) "Tap to open trajectory (${linkedTraj.points.size} pts)" else "Tap to seed Method 3",
                                 color = if (linkedTraj != null) BullGreen else TextSec, fontSize = 9.sp
                             )
                         }
@@ -786,6 +890,29 @@ private fun MlHarvestTabContent(
                     Text("Universe: ${h.universeSymbolCount} · Live Rows: ${h.snapshotRowCount} · Active TFs: ${h.activeTimeframes.joinToString()}", color = TextSec, fontSize = 10.sp)
                 }
                 Text("Local imported/streamed snapshots: ${state.importedSnapshots.size}", color = BullGreen, fontSize = 11.sp)
+            }
+        }
+
+        val st = state.storageSummary
+        Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, if (st.writeBlockedByLowSpace) BearRed else BorderDark), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Local Storage & Retention", color = if (st.writeBlockedByLowSpace) BearRed else BullGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Daily archives: ${st.archiveFileCount} file(s) (${st.archiveTotalBytes / 1024} KB) · Research DB: ${st.sqliteDbBytes / 1024} KB",
+                    color = TextPri, fontSize = 10.sp, fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    "Free space: ${st.freeSpaceMb} MB (guard min ${st.minFreeSpaceMb} MB) · Retention: ${st.retentionDays}d" +
+                        (st.oldestUtcDate?.let { " · Oldest: $it" } ?: ""),
+                    color = if (st.writeBlockedByLowSpace) BearRed else TextSec,
+                    fontSize = 10.sp, fontFamily = FontFamily.Monospace
+                )
+                if (st.writeBlockedByLowSpace) {
+                    Text("Low free space — new ML Harvest writes are paused until space is freed.", color = BearRed, fontSize = 10.sp)
+                }
+                OutlinedButton(onClick = { viewModel.pruneOldData() }) {
+                    Text("Prune Old Data (>${st.retentionDays}d)", fontSize = 11.sp, color = WarnAmber)
+                }
             }
         }
 

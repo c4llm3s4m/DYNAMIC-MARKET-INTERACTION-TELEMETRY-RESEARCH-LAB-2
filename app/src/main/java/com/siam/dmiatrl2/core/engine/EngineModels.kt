@@ -1,6 +1,7 @@
 package com.siam.dmiatrl2.core.engine
 
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import kotlinx.serialization.Serializable
 import java.util.Locale
 import kotlin.math.abs
 
@@ -47,6 +48,32 @@ data class EnginePremiumIndex(
     val lastFundingRate: Double,
     val nextFundingTimeMs: Long = 0L,
     val timestampMs: Long = 0L
+)
+
+data class EngineTicker24h(
+    val symbol: String,
+    val priceChangePct: Double,
+    val quoteVolume24h: Double,
+    val lastPrice: Double = 0.0,
+    val closeTimeMs: Long = 0L
+)
+
+@Serializable
+data class PersistedHysteresisEntry(
+    val symbol: String,
+    val timeframe: String,
+    val confirmedStage: String,
+    val confirmedBearSubStage: String,
+    val pendingStage: String? = null,
+    val pendingBearSubStage: String? = null,
+    val pendingCount: Int = 0
+)
+
+@Serializable
+data class PersistedEngineState(
+    val hysteresis: List<PersistedHysteresisEntry> = emptyList(),
+    val oiStreaks: Map<String, Int> = emptyMap(),
+    val savedAtMs: Long = 0L
 )
 
 enum class ValtMoveMode { BODY_ONLY, FULL_CANDLE }
@@ -358,6 +385,13 @@ class EngineSessionBuffer(
         oiStreaks[k] = next
         return next
     }
+
+    fun exportOiStreaks(): Map<String, Int> = oiStreaks.toMap()
+
+    fun restoreOiStreaks(streaks: Map<String, Int>) {
+        oiStreaks.clear()
+        for ((tf, v) in streaks) oiStreaks[tfKey(tf)] = v
+    }
 }
 
 fun timeframeDurationMs(timeframe: String): Long {
@@ -378,6 +412,33 @@ class TelemetryHistoryBuffer(private val maxSymbols: Int = 60) {
             if (eldest != null) map.remove(eldest)
         }
         return EngineSessionBuffer(key).also { map[key] = it }
+    }
+
+    /** Exports `"SYMBOL|tf" -> streak` map for lightweight SQLite persistence across restarts. */
+    @Synchronized
+    fun exportOiStreaks(): Map<String, Int> {
+        val out = LinkedHashMap<String, Int>()
+        for ((sym, buf) in map) {
+            for ((tf, streak) in buf.exportOiStreaks()) {
+                if (streak != 0) out["$sym|$tf"] = streak
+            }
+        }
+        return out
+    }
+
+    @Synchronized
+    fun restoreOiStreaks(persisted: Map<String, Int>) {
+        val grouped = HashMap<String, MutableMap<String, Int>>()
+        for ((key, streak) in persisted) {
+            val sep = key.indexOf('|')
+            if (sep <= 0 || sep >= key.length - 1) continue
+            val sym = key.substring(0, sep).trim().uppercase(Locale.US)
+            val tf = key.substring(sep + 1).trim().lowercase(Locale.US)
+            grouped.getOrPut(sym) { HashMap() }[tf] = streak
+        }
+        for ((sym, streaks) in grouped) {
+            getOrCreate(sym).restoreOiStreaks(streaks)
+        }
     }
 
     @Synchronized
