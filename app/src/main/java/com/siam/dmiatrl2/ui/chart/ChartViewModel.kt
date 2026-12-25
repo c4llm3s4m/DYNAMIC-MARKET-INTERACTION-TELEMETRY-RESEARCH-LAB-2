@@ -697,7 +697,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         oiJob?.cancel()
         olderJob?.cancel()
         gapFillJob?.cancel()
-        wsManager.pause()
+        // Keep the persistent WebSocket alive across symbol/TF switches; subscribe() swaps streams in-place
         olderExhaustedForKey.remove(key)
 
         loadJob = viewModelScope.launch {

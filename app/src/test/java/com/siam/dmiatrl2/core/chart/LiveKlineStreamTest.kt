@@ -174,7 +174,26 @@ class LiveKlineStreamTest {
 
         // IPv6-only fallback stays intact
         assertEquals(listOf(v6a, v6b), BinanceKlineWsParser.preferIpv4AndRotate(listOf(v6a, v6b), 2))
-        assertTrue(BinanceKlineWebSocketManager.HANDSHAKE_TIMEOUT_MS < BinanceKlineWebSocketManager.STALE_TICK_TIMEOUT_MS)
+        assertEquals(6_000L, BinanceKlineWebSocketManager.HANDSHAKE_TIMEOUT_MS)
+        assertEquals(30_000L, BinanceKlineWebSocketManager.STALE_TICK_TIMEOUT_MS)
+    }
+
+    @Test
+    fun streamMultiplexHelpers_formatPayloadsAndFilterStaleFrames() {
+        assertEquals("btcusdt@kline_5m", BinanceKlineWsParser.streamName(" BTCUSDT ", ChartTimeframe.M5))
+        assertEquals(
+            """{"method":"UNSUBSCRIBE","params":["btcusdt@kline_15m"],"id":1}""",
+            BinanceKlineWsParser.unsubscribeMessage("btcusdt@kline_15m", 1L)
+        )
+        assertEquals(
+            """{"method":"SUBSCRIBE","params":["btcusdt@kline_5m"],"id":2}""",
+            BinanceKlineWsParser.subscribeMessage("btcusdt@kline_5m", 2L)
+        )
+
+        val parsed = BinanceKlineWsParser.parseKlineFrame(frame(closed = false))!!
+        assertTrue(BinanceKlineWsParser.matchesTarget(parsed, "BTCUSDT", ChartTimeframe.M1))
+        assertFalse(BinanceKlineWsParser.matchesTarget(parsed, "BTCUSDT", ChartTimeframe.M5))
+        assertFalse(BinanceKlineWsParser.matchesTarget(parsed, "ETHUSDT", ChartTimeframe.M1))
     }
 
     @Test

@@ -39,7 +39,9 @@ enum class LiveStreamState(val label: String) {
 
 data class ParsedKlineFrame(
     val candle: OhlcvCandle,
-    val eventTimeMs: Long?
+    val eventTimeMs: Long?,
+    val symbol: String? = null,
+    val interval: String? = null
 )
 
 data class LiveWindowUpsertResult(
@@ -81,6 +83,9 @@ object BinanceKlineWsParser {
 
         val takerBuyBase = k["V"]?.jsonPrimitive?.content?.toDoubleOrNull()
             ?.takeIf { it.isFinite() && it >= 0.0 }
+        val symbol = (k["s"] ?: root["s"])?.jsonPrimitive?.content?.trim()?.uppercase(Locale.US)
+            ?.takeIf { it.isNotEmpty() }
+        val interval = k["i"]?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
 
         val candle = OhlcvCandle(
             openTimeMs = openTime,
@@ -93,7 +98,7 @@ object BinanceKlineWsParser {
             isClosed = isClosed,
             takerBuyBaseVolume = takerBuyBase
         )
-        return if (candle.isValid()) ParsedKlineFrame(candle, eventTimeMs) else null
+        return if (candle.isValid()) ParsedKlineFrame(candle, eventTimeMs, symbol, interval) else null
     }
 
     /** Parses a Binance USD-M Futures kline WebSocket JSON frame into an [OhlcvCandle]. */
@@ -230,8 +235,27 @@ object BinanceKlineWsParser {
      * Official post-April-2026 Binance USD-M Futures routed market data endpoint.
      * Legacy unrouted `/ws/...` silently stopped pushing kline frames on 2026-04-23.
      */
+    fun streamName(symbol: String, timeframe: ChartTimeframe): String =
+        "${symbol.trim().lowercase(Locale.US)}@kline_${timeframe.apiValue}"
+
     fun streamUrl(symbol: String, timeframe: ChartTimeframe): String =
-        "wss://fstream.binance.com/market/stream?streams=${symbol.trim().lowercase(Locale.US)}@kline_${timeframe.apiValue}"
+        "wss://fstream.binance.com/market/stream?streams=${streamName(symbol, timeframe)}"
+
+    fun subscribeMessage(stream: String, id: Long): String =
+        """{"method":"SUBSCRIBE","params":["$stream"],"id":$id}"""
+
+    fun unsubscribeMessage(stream: String, id: Long): String =
+        """{"method":"UNSUBSCRIBE","params":["$stream"],"id":$id}"""
+
+    /**
+     * Rejects stale in-flight frames from a previously subscribed symbol/timeframe
+     * during dynamic `UNSUBSCRIBE` -> `SUBSCRIBE` swaps on the shared socket.
+     */
+    fun matchesTarget(frame: ParsedKlineFrame, symbol: String, timeframe: ChartTimeframe): Boolean {
+        val symOk = frame.symbol == null || frame.symbol.equals(symbol.trim(), ignoreCase = true)
+        val tfOk = frame.interval == null || frame.interval.equals(timeframe.apiValue, ignoreCase = false)
+        return symOk && tfOk
+    }
 
     /**
      * Prefers IPv4 records ahead of IPv6/NAT64 addresses (avoiding 64:ff9b:: stalls)
@@ -277,12 +301,15 @@ class BinanceKlineWebSocketManager(
     @Volatile
     private var activeTimeframe: ChartTimeframe? = null
     @Volatile
+    private var subscribedStreamName: String? = null
+    @Volatile
     private var currentState: LiveStreamState = LiveStreamState.IDLE
     @Volatile
     private var hasOpenedCurrentSocket: Boolean = false
 
     private val isStopped = AtomicBoolean(true)
     private val attemptCount = AtomicInteger(0)
+    private val rpcIdCounter = AtomicLong(1L)
     private val connectedAtMs = AtomicLong(0L)
     private val lastTickAtMs = AtomicLong(0L)
 
@@ -292,22 +319,67 @@ class BinanceKlineWebSocketManager(
 
     fun streamState(): LiveStreamState = currentState
 
+    /**
+     * Switches the active `(symbol, timeframe)` kline stream.
+     * When the persistent socket is already open, swaps subscriptions in-place via
+     * `UNSUBSCRIBE` + `SUBSCRIBE` without tearing down TCP/TLS or reconnecting.
+     * If a handshake is already in flight, retargets it and swaps immediately in `onOpen`.
+     */
     @Synchronized
     fun subscribe(symbol: String, timeframe: ChartTimeframe) {
         val cleanSym = symbol.trim().uppercase(Locale.US)
+        val newStream = BinanceKlineWsParser.streamName(cleanSym, timeframe)
         if (!isStopped.get() && activeSymbol == cleanSym && activeTimeframe == timeframe && activeSocket != null) {
             return
         }
-        closeActiveSocketSilently()
-        reconnectJob?.cancel()
+        val prevStream = subscribedStreamName
         activeSymbol = cleanSym
         activeTimeframe = timeframe
         isStopped.set(false)
-        attemptCount.set(0)
         hasEverPausedAfterSubscribe = false
+        reconnectJob?.cancel()
+
+        val ws = activeSocket
+        if (ws != null && hasOpenedCurrentSocket) {
+            // Fast path: reuse live persistent connection with zero reconnect!
+            val swapped = swapStreamOnSocket(ws, prevStream, newStream)
+            if (swapped) {
+                attemptCount.set(0)
+                lastTickAtMs.set(clockMs())
+                ensureWatchdogRunning()
+                return
+            }
+            // Send buffer closed/broken -> fall through to fresh connection
+            closeActiveSocketSilently()
+        } else if (ws != null && !hasOpenedCurrentSocket) {
+            // Handshake already in flight; onOpen will swap from initialStream -> active target
+            onLog("RETARGET pending socket $prevStream -> $newStream")
+            ensureWatchdogRunning()
+            return
+        }
+
+        attemptCount.set(0)
         emitState(LiveStreamState.CONNECTING)
         connectInternal(cleanSym, timeframe)
         ensureWatchdogRunning()
+    }
+
+    private fun swapStreamOnSocket(ws: WebSocket, oldStream: String?, newStream: String): Boolean {
+        if (oldStream == newStream) return true
+        var ok = true
+        if (!oldStream.isNullOrEmpty()) {
+            val unsub = BinanceKlineWsParser.unsubscribeMessage(oldStream, rpcIdCounter.getAndIncrement())
+            ok = ws.send(unsub)
+        }
+        if (ok) {
+            val sub = BinanceKlineWsParser.subscribeMessage(newStream, rpcIdCounter.getAndIncrement())
+            ok = ws.send(sub)
+        }
+        if (ok) {
+            subscribedStreamName = newStream
+            onLog("SWAP ${oldStream ?: "none"} -> $newStream")
+        }
+        return ok
     }
 
     /** Clean foreground-exit pause; cancels watchdog and reconnect without resetting target market. */
@@ -358,10 +430,12 @@ class BinanceKlineWebSocketManager(
 
     @Synchronized
     private fun connectInternal(symbol: String, timeframe: ChartTimeframe) {
+        val initialStream = BinanceKlineWsParser.streamName(symbol, timeframe)
         val url = BinanceKlineWsParser.streamUrl(symbol, timeframe)
         val req = Request.Builder().url(url).build()
         val now = clockMs()
         hasOpenedCurrentSocket = false
+        subscribedStreamName = initialStream
         connectedAtMs.set(now)
         lastTickAtMs.set(now)
         onLog("CONNECT $url")
@@ -372,10 +446,27 @@ class BinanceKlineWebSocketManager(
                     webSocket.cancel()
                     return
                 }
-                hasOpenedCurrentSocket = true
-                connectedAtMs.set(clockMs())
-                lastTickAtMs.set(clockMs())
-                onLog("OPEN $url (HTTP ${response.code})")
+                val targetSym: String?
+                val targetTf: ChartTimeframe?
+                synchronized(this@BinanceKlineWebSocketManager) {
+                    if (!isCallbackValid(webSocket)) {
+                        webSocket.cancel()
+                        return
+                    }
+                    hasOpenedCurrentSocket = true
+                    connectedAtMs.set(clockMs())
+                    lastTickAtMs.set(clockMs())
+                    targetSym = activeSymbol
+                    targetTf = activeTimeframe
+                    onLog("OPEN $url (HTTP ${response.code})")
+                    // If user switched TF/symbol while connecting, swap immediately without reconnecting
+                    if (targetSym != null && targetTf != null) {
+                        val desired = BinanceKlineWsParser.streamName(targetSym, targetTf)
+                        if (desired != initialStream) {
+                            swapStreamOnSocket(webSocket, initialStream, desired)
+                        }
+                    }
+                }
                 // Stay CONNECTING until the first valid kline frame arrives so a silent socket never shows Live
             }
 
@@ -383,6 +474,12 @@ class BinanceKlineWebSocketManager(
                 if (!isCallbackValid(webSocket)) return
                 val parsed = BinanceKlineWsParser.parseKlineFrame(text)
                 if (parsed != null) {
+                    val curSym = activeSymbol ?: return
+                    val curTf = activeTimeframe ?: return
+                    if (!BinanceKlineWsParser.matchesTarget(parsed, curSym, curTf)) {
+                        // Drop trailing in-flight frame from previous stream during in-place UNSUBSCRIBE/SUBSCRIBE
+                        return
+                    }
                     val now = clockMs()
                     hasOpenedCurrentSocket = true
                     attemptCount.set(0)
@@ -392,31 +489,35 @@ class BinanceKlineWebSocketManager(
                     if (currentState != LiveStreamState.LIVE) {
                         emitState(LiveStreamState.LIVE)
                     }
-                    onKlineUpdate(symbol, timeframe, parsed.candle)
+                    onKlineUpdate(curSym, curTf, parsed.candle)
                 } else if (text.contains("\"result\":null")) {
                     // Valid server ACK resets backoff counter
                     attemptCount.set(0)
                 } else {
-                    onLog("UNPARSED $symbol ${timeframe.apiValue}: ${text.take(120)}")
+                    onLog("UNPARSED ${activeSymbol ?: ""} ${activeTimeframe?.apiValue ?: ""}: ${text.take(120)}")
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 if (!isCallbackValid(webSocket)) return
-                onLog("CLOSING $symbol ${timeframe.apiValue} code=$code reason=$reason")
+                onLog("CLOSING ${activeSymbol ?: ""} ${activeTimeframe?.apiValue ?: ""} code=$code reason=$reason")
                 webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!isCallbackValid(webSocket)) return
-                onLog("CLOSED $symbol ${timeframe.apiValue} code=$code reason=$reason")
-                scheduleReconnect(symbol, timeframe)
+                val sym = activeSymbol ?: return
+                val tf = activeTimeframe ?: return
+                onLog("CLOSED $sym ${tf.apiValue} code=$code reason=$reason")
+                scheduleReconnect(sym, tf)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!isCallbackValid(webSocket)) return
-                onLog("FAIL $symbol ${timeframe.apiValue} code=${response?.code} err=${t.javaClass.simpleName}: ${t.message}")
-                scheduleReconnect(symbol, timeframe)
+                val sym = activeSymbol ?: return
+                val tf = activeTimeframe ?: return
+                onLog("FAIL $sym ${tf.apiValue} code=${response?.code} err=${t.javaClass.simpleName}: ${t.message}")
+                scheduleReconnect(sym, tf)
             }
         }
         activeSocket = client.newWebSocket(req, listener)
@@ -424,18 +525,23 @@ class BinanceKlineWebSocketManager(
 
     @Synchronized
     private fun scheduleReconnect(symbol: String, timeframe: ChartTimeframe) {
-        if (isStopped.get() || activeSymbol != symbol || activeTimeframe != timeframe) return
+        if (isStopped.get()) return
+        val curSym = activeSymbol ?: return
+        val curTf = activeTimeframe ?: return
+        if (curSym != symbol || curTf != timeframe) return
         closeActiveSocketSilently()
         val nextAttempt = attemptCount.incrementAndGet()
         val waitMs = BinanceKlineWsParser.computeBackoffDelayMs(nextAttempt)
-        onLog("RECONNECT $symbol ${timeframe.apiValue} attempt=$nextAttempt wait=${waitMs}ms silent=${clockMs() - lastTickAtMs.get()}ms")
+        onLog("RECONNECT $curSym ${curTf.apiValue} attempt=$nextAttempt wait=${waitMs}ms silent=${clockMs() - lastTickAtMs.get()}ms")
         emitState(if (nextAttempt >= 4) LiveStreamState.OFFLINE else LiveStreamState.RECONNECTING)
         reconnectJob?.cancel()
         reconnectJob = scope.launch(Dispatchers.IO) {
             delay(waitMs)
-            if (isStopped.get() || activeSymbol != symbol || activeTimeframe != timeframe) return@launch
-            onGapFillNeeded(symbol, timeframe)
-            connectInternal(symbol, timeframe)
+            val retrySym = activeSymbol ?: return@launch
+            val retryTf = activeTimeframe ?: return@launch
+            if (isStopped.get()) return@launch
+            onGapFillNeeded(retrySym, retryTf)
+            connectInternal(retrySym, retryTf)
         }
     }
 
@@ -462,6 +568,7 @@ class BinanceKlineWebSocketManager(
         val old = activeSocket
         activeSocket = null
         hasOpenedCurrentSocket = false
+        subscribedStreamName = null
         // Cancel immediately so a stalled HTTP 101 handshake never lingers and competes on reconnect
         runCatching { old?.cancel() }
     }
