@@ -1,0 +1,605 @@
+package com.siam.dmiatrl2.ui.chart
+
+import android.app.Application
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.siam.dmiatrl2.core.chart.BinanceFuturesClient
+import com.siam.dmiatrl2.core.chart.BinanceOiPaginator
+import com.siam.dmiatrl2.core.chart.CandleWindowMerger
+import com.siam.dmiatrl2.core.chart.ChartObservationRecord
+import com.siam.dmiatrl2.core.chart.ChartSelection
+import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.chart.MarketSymbol
+import com.siam.dmiatrl2.core.chart.MergedCandleWindow
+import com.siam.dmiatrl2.core.chart.OhlcvCandle
+import com.siam.dmiatrl2.core.chart.OiAvailabilityStatus
+import com.siam.dmiatrl2.core.chart.OiCoverageState
+import com.siam.dmiatrl2.core.chart.OiSample
+import com.siam.dmiatrl2.core.chart.SqliteChartStore
+import com.siam.dmiatrl2.core.chart.indicators.RavvAdxAnchoredVwap
+import com.siam.dmiatrl2.core.chart.indicators.RavvSeriesResult
+import com.siam.dmiatrl2.core.chart.indicators.RavvSettings
+import com.siam.dmiatrl2.core.chart.indicators.RawIntensityIndicator
+import com.siam.dmiatrl2.core.chart.indicators.RawIntensitySeriesResult
+import com.siam.dmiatrl2.core.chart.indicators.RawIntensitySettings
+import com.siam.dmiatrl2.core.chart.indicators.TsiIndicator
+import com.siam.dmiatrl2.core.chart.indicators.TsiSeriesResult
+import com.siam.dmiatrl2.core.chart.indicators.TsiSettings
+import com.siam.dmiatrl2.core.telemetry.AndroidScannerTelemetryClient
+import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
+import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
+import com.siam.dmiatrl2.core.telemetry.ProviderHealthStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+enum class ChartToolMode(val label: String) {
+    BROWSE("Crosshair"),
+    CANDLE("Candle"),
+    PRICE_LEVEL("Price Line"),
+    RANGE("Range")
+}
+
+data class ChartUiState(
+    val symbol: String = MarketSymbol.DEFAULT_SYMBOL,
+    val activeMeta: MarketSymbol = MarketSymbol.SEED_SYMBOLS.first(),
+    val symbols: List<MarketSymbol> = MarketSymbol.SEED_SYMBOLS,
+    val timeframe: ChartTimeframe = ChartTimeframe.M15,
+    val window: MergedCandleWindow = MergedCandleWindow(),
+    val isLoading: Boolean = false,
+    val isLoadingOlder: Boolean = false,
+    val errorMessage: String? = null,
+    val statusNotice: String? = null,
+    val toolMode: ChartToolMode = ChartToolMode.BROWSE,
+    val crosshairIndex: Int? = null,
+    val selection: ChartSelection? = null,
+    val pendingRangeStart: Pair<Long, Double>? = null,
+    val ravvEnabled: Boolean = true,
+    val tsiEnabled: Boolean = true,
+    val ritEnabled: Boolean = true,
+    val ravvSeries: RavvSeriesResult? = null,
+    val tsiSeries: TsiSeriesResult? = null,
+    val ritSeries: RawIntensitySeriesResult? = null,
+    val oiCoverage: OiCoverageState = OiCoverageState(),
+    val ipcHealth: ProviderHealthStatus = ProviderHealthStatus(
+        state = ProviderHealthState.NO_DATA,
+        checkedAtMs = 0L,
+        detail = "Checking PerpRadarScanner IPC…"
+    ),
+    val capturedCount: Int = 0,
+    val showTelemetryDialog: Boolean = false,
+    val showCreateRuleHandoff: Boolean = false
+)
+
+class ChartViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val api = BinanceFuturesClient()
+    private val store = SqliteChartStore(application)
+    private val ipcClient = AndroidScannerTelemetryClient(application)
+
+    private val memoryCandles = LinkedHashMap<String, List<OhlcvCandle>>()
+    private var loadJob: Job? = null
+    private var olderJob: Job? = null
+    private var oiJob: Job? = null
+    private var indicatorJob: Job? = null
+    private var olderExhaustedForKey = HashSet<String>()
+
+    private val _uiState = MutableStateFlow(ChartUiState())
+    val uiState: StateFlow<ChartUiState> = _uiState.asStateFlow()
+
+    init {
+        refreshIpcHealth()
+        viewModelScope.launch {
+            val count = store.countChartObservations()
+            _uiState.update { it.copy(capturedCount = count) }
+        }
+        loadSymbols()
+        loadMarket(MarketSymbol.DEFAULT_SYMBOL, ChartTimeframe.M15)
+    }
+
+    fun selectSymbol(symbol: String) {
+        val clean = symbol.trim().uppercase()
+        if (clean.isEmpty() || clean == _uiState.value.symbol) return
+        val meta = _uiState.value.symbols.firstOrNull { it.symbol == clean }
+            ?: MarketSymbol(clean, clean.removeSuffix("USDT"))
+        _uiState.update {
+            it.copy(
+                symbol = clean,
+                activeMeta = meta,
+                selection = null,
+                crosshairIndex = null,
+                pendingRangeStart = null,
+                statusNotice = null
+            )
+        }
+        loadMarket(clean, _uiState.value.timeframe)
+    }
+
+    fun selectTimeframe(timeframe: ChartTimeframe) {
+        if (timeframe == _uiState.value.timeframe) return
+        _uiState.update {
+            it.copy(
+                timeframe = timeframe,
+                selection = null,
+                crosshairIndex = null,
+                pendingRangeStart = null,
+                statusNotice = null
+            )
+        }
+        loadMarket(_uiState.value.symbol, timeframe)
+    }
+
+    fun refresh() {
+        refreshIpcHealth()
+        loadMarket(_uiState.value.symbol, _uiState.value.timeframe)
+    }
+
+    fun refreshIpcHealth() {
+        viewModelScope.launch {
+            val status = ipcClient.checkHealth()
+            _uiState.update { it.copy(ipcHealth = status) }
+        }
+    }
+
+    fun setToolMode(mode: ChartToolMode) {
+        _uiState.update {
+            it.copy(
+                toolMode = mode,
+                pendingRangeStart = if (mode == ChartToolMode.RANGE) it.pendingRangeStart else null,
+                statusNotice = when (mode) {
+                    ChartToolMode.BROWSE -> null
+                    ChartToolMode.CANDLE -> "Tap a candle to select"
+                    ChartToolMode.PRICE_LEVEL -> "Tap price level (anchor only — not telemetry)"
+                    ChartToolMode.RANGE -> "Tap start candle for range"
+                }
+            )
+        }
+    }
+
+    fun updateCrosshairIndex(index: Int?) {
+        _uiState.update { if (it.crosshairIndex == index) it else it.copy(crosshairIndex = index) }
+    }
+
+    fun onCandleTapped(index: Int) {
+        val state = _uiState.value
+        val candles = state.window.allAscending()
+        val candle = candles.getOrNull(index) ?: return
+        when (state.toolMode) {
+            ChartToolMode.BROWSE -> {
+                _uiState.update { it.copy(crosshairIndex = index) }
+            }
+            ChartToolMode.CANDLE -> {
+                val sel = CandleWindowMerger.buildCandleSelection(state.symbol, state.timeframe, candle)
+                _uiState.update {
+                    it.copy(
+                        selection = sel,
+                        crosshairIndex = index,
+                        pendingRangeStart = null,
+                        statusNotice = null
+                    )
+                }
+            }
+            ChartToolMode.RANGE -> {
+                val start = state.pendingRangeStart
+                if (start == null) {
+                    _uiState.update {
+                        it.copy(
+                            pendingRangeStart = candle.openTimeMs to candle.close,
+                            statusNotice = "Tap end candle to complete range"
+                        )
+                    }
+                } else {
+                    val sel = CandleWindowMerger.buildRangeSelection(
+                        symbol = state.symbol,
+                        timeframe = state.timeframe,
+                        candles = candles,
+                        firstOpenTimeMs = start.first,
+                        secondOpenTimeMs = candle.openTimeMs,
+                        firstPrice = start.second,
+                        secondPrice = candle.close
+                    )
+                    _uiState.update {
+                        it.copy(
+                            selection = sel,
+                            pendingRangeStart = null,
+                            statusNotice = null
+                        )
+                    }
+                }
+            }
+            ChartToolMode.PRICE_LEVEL -> Unit
+        }
+    }
+
+    fun onPriceLevelTapped(price: Double, contextCandleIndex: Int?) {
+        if (!price.isFinite() || price <= 0.0) return
+        val state = _uiState.value
+        val ctxTs = contextCandleIndex?.let { state.window.allAscending().getOrNull(it)?.openTimeMs }
+        val sel = ChartSelection.PriceLevelSelection(
+            symbol = state.symbol,
+            timeframe = state.timeframe,
+            price = price,
+            selectedAtMs = System.currentTimeMillis(),
+            contextTimestampMs = ctxTs
+        )
+        _uiState.update {
+            it.copy(
+                selection = sel,
+                pendingRangeStart = null,
+                statusNotice = "Price line placed — anchor only, not a telemetry snapshot."
+            )
+        }
+    }
+
+    fun clearSelection() {
+        _uiState.update {
+            it.copy(
+                selection = null,
+                crosshairIndex = null,
+                pendingRangeStart = null,
+                statusNotice = null
+            )
+        }
+    }
+
+    fun toggleRavv() {
+        _uiState.update { it.copy(ravvEnabled = !it.ravvEnabled) }
+        recomputeIndicators()
+    }
+
+    fun toggleTsi() {
+        _uiState.update { it.copy(tsiEnabled = !it.tsiEnabled) }
+        recomputeIndicators()
+    }
+
+    fun toggleRit() {
+        _uiState.update { it.copy(ritEnabled = !it.ritEnabled) }
+        recomputeIndicators()
+    }
+
+    fun openTelemetryInspector() {
+        refreshIpcHealth()
+        _uiState.update { it.copy(showTelemetryDialog = true) }
+    }
+
+    fun dismissTelemetryInspector() {
+        _uiState.update { it.copy(showTelemetryDialog = false) }
+    }
+
+    fun openCreateRuleHandoff() {
+        _uiState.update { it.copy(showCreateRuleHandoff = true) }
+    }
+
+    fun dismissCreateRuleHandoff() {
+        _uiState.update { it.copy(showCreateRuleHandoff = false) }
+    }
+
+    /**
+     * Chart-driven **Capture Now**.
+     * Strictly saves `DMIATRL2_CHART_ONLY` until PerpRadarScanner exposes live `/snapshot` IPC.
+     * Never substitutes current telemetry for historical candles, and refuses `PriceLevelSelection`.
+     */
+    fun captureSelectedObservation() {
+        val state = _uiState.value
+        val sel = state.selection
+        val nowMs = System.currentTimeMillis()
+        val candle = when (sel) {
+            is ChartSelection.PriceLevelSelection -> {
+                _uiState.update {
+                    it.copy(statusNotice = "Price level is not a telemetry observation — select a candle.")
+                }
+                return
+            }
+            is ChartSelection.CandleSelection -> OhlcvCandle(
+                sel.openTimeMs, sel.closeTimeMs, sel.open, sel.high, sel.low, sel.close, sel.volume, sel.isClosed
+            )
+            is ChartSelection.RangeSelection -> {
+                _uiState.update {
+                    it.copy(statusNotice = "Select a single candle to capture an observation.")
+                }
+                return
+            }
+            null -> state.window.allAscending().lastOrNull() ?: return
+        }
+        val record = ChartObservationRecord(
+            observationId = "chart-${UUID.randomUUID().toString().take(12)}",
+            symbol = state.symbol,
+            timeframe = state.timeframe,
+            barOpenTimeMs = candle.openTimeMs,
+            barCloseTimeMs = candle.closeTimeMs,
+            capturedAtMs = nowMs,
+            open = candle.open,
+            high = candle.high,
+            low = candle.low,
+            close = candle.close,
+            volume = candle.volume,
+            isClosed = candle.isClosed,
+            provenance = ObservationProvenance.DMIATRL2_CHART_ONLY,
+            selectionType = if (sel != null) "CANDLE" else "LATEST_BAR"
+        )
+        viewModelScope.launch {
+            store.insertChartObservation(record)
+            val total = store.countChartObservations()
+            _uiState.update {
+                it.copy(
+                    capturedCount = total,
+                    statusNotice = "Saved ${state.symbol} ${state.timeframe.label} as DMIATRL2_CHART_ONLY (#$total)."
+                )
+            }
+        }
+    }
+
+    fun loadOlderHistory() {
+        val state = _uiState.value
+        val key = "${state.symbol}|${state.timeframe.apiValue}"
+        if (state.isLoading || state.isLoadingOlder || key in olderExhaustedForKey) return
+        val oldestMs = state.window.closedCandles.firstOrNull()?.openTimeMs ?: return
+        if (!isNetworkConnected()) return
+
+        olderJob?.cancel()
+        olderJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingOlder = true) }
+            try {
+                val older = api.fetchKlines(
+                    symbol = state.symbol,
+                    timeframe = state.timeframe,
+                    limit = BinanceFuturesClient.DEFAULT_PAGE_LIMIT,
+                    endTimeMs = oldestMs - 1L
+                )
+                if (older.isEmpty() || older.first().openTimeMs >= oldestMs) {
+                    olderExhaustedForKey.add(key)
+                }
+                if (older.isNotEmpty()) {
+                    store.upsertCandles(state.symbol, state.timeframe, older)
+                    val curState = _uiState.value
+                    if (curState.symbol == state.symbol && curState.timeframe == state.timeframe) {
+                        val merged = CandleWindowMerger.merge(curState.window.allAscending(), older, state.timeframe)
+                        memoryCandles[key] = merged.allAscending()
+                        _uiState.update { it.copy(window = merged) }
+                        recomputeIndicators()
+                        loadOiHistory(state.symbol, state.timeframe, merged)
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(statusNotice = "Older history fetch failed: ${e.message}") }
+            } finally {
+                _uiState.update { it.copy(isLoadingOlder = false) }
+            }
+        }
+    }
+
+    private fun loadSymbols() {
+        viewModelScope.launch {
+            if (!isNetworkConnected()) return@launch
+            runCatching { api.fetchPerpetualSymbols() }.onSuccess { list ->
+                _uiState.update { state ->
+                    val active = list.firstOrNull { it.symbol == state.symbol } ?: state.activeMeta
+                    state.copy(symbols = list, activeMeta = active)
+                }
+            }
+        }
+    }
+
+    private fun loadMarket(symbol: String, timeframe: ChartTimeframe) {
+        val key = "$symbol|${timeframe.apiValue}"
+        loadJob?.cancel()
+        oiJob?.cancel()
+        olderJob?.cancel()
+        olderExhaustedForKey.remove(key)
+
+        loadJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+
+            // 1. Show cached candles immediately (memory -> SQLite)
+            val mem = memoryCandles[key]
+            val cached = if (!mem.isNullOrEmpty()) mem else store.loadLatestCandles(symbol, timeframe, 500)
+            if (cached.isNotEmpty()) {
+                val mergedCached = CandleWindowMerger.merge(emptyList(), cached, timeframe)
+                memoryCandles[key] = mergedCached.allAscending()
+                _uiState.update { it.copy(window = mergedCached) }
+                recomputeIndicators()
+                loadOiHistory(symbol, timeframe, mergedCached)
+            }
+
+            // 2. Fetch fresh Binance USD-M Futures klines (native timeframe)
+            if (!isNetworkConnected()) {
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = if (cached.isEmpty()) "Offline — no cached candles" else "Offline — showing cached data"
+                    )
+                }
+                return@launch
+            }
+            try {
+                val fetched = api.fetchKlines(symbol, timeframe, limit = BinanceFuturesClient.DEFAULT_PAGE_LIMIT)
+                if (_uiState.value.symbol != symbol || _uiState.value.timeframe != timeframe) return@launch
+                if (fetched.isNotEmpty()) {
+                    store.upsertCandles(symbol, timeframe, fetched)
+                    val merged = CandleWindowMerger.merge(cached, fetched, timeframe)
+                    memoryCandles[key] = merged.allAscending()
+                    _uiState.update { it.copy(window = merged, isLoading = false, errorMessage = null) }
+                    recomputeIndicators()
+                    loadOiHistory(symbol, timeframe, merged)
+                } else {
+                    _uiState.update { it.copy(isLoading = false, errorMessage = "No candles returned for $symbol") }
+                }
+            } catch (e: Exception) {
+                if (_uiState.value.symbol == symbol && _uiState.value.timeframe == timeframe) {
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = if (cached.isEmpty()) "Load failed: ${e.message}" else "Refresh failed — using cached candles"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun loadOiHistory(symbol: String, timeframe: ChartTimeframe, window: MergedCandleWindow) {
+        val supported = OiSample.supportedBinancePeriod(timeframe)
+        if (supported == null) {
+            _uiState.update {
+                it.copy(
+                    oiCoverage = OiCoverageState(
+                        symbol = symbol,
+                        timeframe = timeframe,
+                        status = OiAvailabilityStatus.CADENCE_MISMATCH,
+                        message = "1m unsupported by Binance openInterestHist (request clamped to 5m; never fabricated onto 1m bars)"
+                    )
+                )
+            }
+            recomputeIndicators()
+            return
+        }
+
+        val oldestNeededMs = window.closedCandles.firstOrNull()?.openTimeMs ?: -1L
+        val nowMs = System.currentTimeMillis()
+        val predates = oldestNeededMs > 0L && oldestNeededMs < OiSample.retentionCutoffMs(nowMs)
+
+        oiJob?.cancel()
+        oiJob = viewModelScope.launch {
+            val cachedOi = store.loadOiSamples(symbol, supported, 1_500)
+            if (cachedOi.isNotEmpty()) {
+                _uiState.update {
+                    it.copy(
+                        oiCoverage = OiCoverageState(
+                            symbol = symbol,
+                            timeframe = timeframe,
+                            status = OiAvailabilityStatus.PARTIAL,
+                            samples = cachedOi,
+                            predates30dRetention = predates,
+                            message = "Loaded ${cachedOi.size} cached OI samples"
+                        )
+                    )
+                }
+                recomputeIndicators()
+            } else {
+                _uiState.update {
+                    it.copy(
+                        oiCoverage = OiCoverageState(
+                            symbol = symbol,
+                            timeframe = timeframe,
+                            status = OiAvailabilityStatus.LOADING,
+                            predates30dRetention = predates
+                        )
+                    )
+                }
+            }
+
+            if (!isNetworkConnected()) {
+                _uiState.update {
+                    it.copy(
+                        oiCoverage = it.oiCoverage.copy(
+                            status = if (cachedOi.isEmpty()) OiAvailabilityStatus.OFFLINE else OiAvailabilityStatus.PARTIAL,
+                            message = "Offline — cached OI only"
+                        )
+                    )
+                }
+                recomputeIndicators()
+                return@launch
+            }
+
+            try {
+                val paged = BinanceOiPaginator.fetchBackwardToTarget(
+                    oldestNeededMs = if (oldestNeededMs > 0L) oldestNeededMs else OiSample.retentionCutoffMs(nowMs),
+                    nowMs = nowMs
+                ) { limit, endTimeMs ->
+                    api.fetchOpenInterestHist(symbol, timeframe, limit = limit, endTimeMs = endTimeMs)
+                }
+                val live = runCatching { api.fetchLiveOpenInterest(symbol, timeframe) }.getOrNull()
+                if (_uiState.value.symbol != symbol || _uiState.value.timeframe != timeframe) return@launch
+                if (paged.samples.isNotEmpty()) {
+                    store.upsertOiSamples(symbol, supported, paged.samples)
+                }
+                val mergedMap = LinkedHashMap<Long, OiSample>()
+                for (s in cachedOi) mergedMap[s.timestampMs] = s
+                for (s in paged.samples) mergedMap[s.timestampMs] = s
+                val merged = mergedMap.values.sortedBy { it.timestampMs }
+                _uiState.update {
+                    it.copy(
+                        oiCoverage = OiCoverageState(
+                            symbol = symbol,
+                            timeframe = timeframe,
+                            status = when {
+                                merged.isEmpty() -> OiAvailabilityStatus.UNAVAILABLE
+                                paged.predates30dRetention -> OiAvailabilityStatus.PARTIAL
+                                else -> OiAvailabilityStatus.AVAILABLE
+                            },
+                            samples = merged,
+                            liveSample = live,
+                            predates30dRetention = paged.predates30dRetention,
+                            message = if (paged.predates30dRetention) {
+                                "Binance OI (${paged.pagesFetched}p) · older range predates 30d retention"
+                            } else {
+                                "Binance OI (${paged.pagesFetched}p, ${merged.size} samples)"
+                            }
+                        )
+                    )
+                }
+                recomputeIndicators()
+            } catch (e: Exception) {
+                if (_uiState.value.symbol == symbol && _uiState.value.timeframe == timeframe) {
+                    _uiState.update {
+                        it.copy(
+                            oiCoverage = it.oiCoverage.copy(
+                                status = if (cachedOi.isEmpty()) OiAvailabilityStatus.UNAVAILABLE else OiAvailabilityStatus.PARTIAL,
+                                message = "OI unavailable: ${e.message}"
+                            )
+                        )
+                    }
+                    recomputeIndicators()
+                }
+            }
+        }
+    }
+
+    private fun recomputeIndicators() {
+        val state = _uiState.value
+        val candles = state.window.allAscending()
+        if (candles.isEmpty()) return
+        val cov = state.oiCoverage
+        val oiMap = if (cov.symbol == state.symbol && cov.timeframe == state.timeframe) cov.toAlignedMap() else emptyMap()
+        val liveOi = if (cov.symbol == state.symbol && cov.timeframe == state.timeframe) cov.liveSample else null
+        val oiStatus = if (cov.symbol == state.symbol && cov.timeframe == state.timeframe) cov.status else OiAvailabilityStatus.UNAVAILABLE
+
+        indicatorJob?.cancel()
+        indicatorJob = viewModelScope.launch {
+            val (ravv, tsi, rit) = withContext(Dispatchers.Default) {
+                Triple(
+                    if (state.ravvEnabled) RavvAdxAnchoredVwap.computeSeries(state.symbol, state.timeframe, candles, RavvSettings()) else null,
+                    if (state.tsiEnabled) TsiIndicator.computeSeries(state.symbol, state.timeframe, candles, TsiSettings(), oiMap, liveOi, oiStatus, cov.message) else null,
+                    if (state.ritEnabled) RawIntensityIndicator.computeSeries(state.symbol, state.timeframe, candles, RawIntensitySettings()) else null
+                )
+            }
+            if (_uiState.value.symbol == state.symbol && _uiState.value.timeframe == state.timeframe) {
+                _uiState.update { it.copy(ravvSeries = ravv, tsiSeries = tsi, ritSeries = rit) }
+            }
+        }
+    }
+
+    private fun isNetworkConnected(): Boolean {
+        val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java) ?: return false
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    override fun onCleared() {
+        loadJob?.cancel()
+        olderJob?.cancel()
+        oiJob?.cancel()
+        indicatorJob?.cancel()
+        store.close()
+        super.onCleared()
+    }
+}

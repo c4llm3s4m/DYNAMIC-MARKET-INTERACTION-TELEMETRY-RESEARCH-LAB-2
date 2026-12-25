@@ -1,0 +1,446 @@
+package com.siam.dmiatrl2.ui.chart
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.CandlestickChart
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.HorizontalRule
+import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.siam.dmiatrl2.core.chart.ChartSelection
+import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
+import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+private val BgDark = Color(0xFF0D1117)
+private val PanelDark = Color(0xFF131922)
+private val BorderDark = Color(0xFF212A36)
+private val TextPri = Color(0xFFE6EDF3)
+private val TextSec = Color(0xFF9BA6B2)
+private val AccentCyan = Color(0xFF38BDF8)
+private val BullGreen = Color(0xFF16C784)
+private val BearRed = Color(0xFFEA3943)
+private val WarnAmber = Color(0xFFF59E0B)
+
+/**
+ * Portrait-first, resizable Compose trading chart workspace for DMIATRL2 (Part 1).
+ * Fully usable independently of Rule Studio (Part 2).
+ */
+@Composable
+fun ChartScreen(viewModel: ChartViewModel) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    var showSymbolDialog by remember { mutableStateOf(false) }
+
+    val candles = state.window.allAscending()
+    val readoutIdx = state.crosshairIndex ?: candles.lastIndex.takeIf { it >= 0 }
+    val readoutCandle = readoutIdx?.let { candles.getOrNull(it) }
+    val utcFmt = remember {
+        SimpleDateFormat("yyyy-MM-dd HH:mm 'UTC'", Locale.US).apply { timeZone = TimeZone.getTimeZone("UTC") }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BgDark)
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .windowInsetsPadding(WindowInsets.navigationBars)
+    ) {
+        // 1. Compact Header (Symbol, Price, IPC Health Pill, Refresh)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(PanelDark)
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = BgDark,
+                border = BorderStroke(1.dp, BorderDark),
+                modifier = Modifier.clickable { showSymbolDialog = true }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(state.symbol, color = TextPri, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Icon(Icons.Default.ArrowDropDown, contentDescription = "Select symbol", tint = TextSec, modifier = Modifier.size(18.dp))
+                }
+            }
+            readoutCandle?.let { c ->
+                val col = if (c.close >= c.open) BullGreen else BearRed
+                Text(
+                    text = formatPriceShort(c.close, state.activeMeta.pricePrecision),
+                    color = col,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
+            val healthColor = when (state.ipcHealth.state) {
+                ProviderHealthState.CONNECTED -> BullGreen
+                ProviderHealthState.STALE -> WarnAmber
+                ProviderHealthState.PERMISSION_DENIED, ProviderHealthState.ERROR -> BearRed
+                else -> TextSec
+            }
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = healthColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, healthColor.copy(alpha = 0.45f)),
+                modifier = Modifier.clickable { viewModel.openTelemetryInspector() }
+            ) {
+                Text(
+                    text = "IPC: ${state.ipcHealth.state.label}",
+                    color = healthColor,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+            IconButton(onClick = { viewModel.refresh() }, modifier = Modifier.size(30.dp)) {
+                Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = TextSec, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        // 2. Timeframe & Indicator Toggle Strip
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(PanelDark)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ChartTimeframe.entries.forEach { tf ->
+                CompactPill(
+                    label = tf.label,
+                    selected = state.timeframe == tf,
+                    accent = AccentCyan,
+                    onClick = { viewModel.selectTimeframe(tf) }
+                )
+            }
+            Text("|", color = BorderDark, fontSize = 12.sp)
+            CompactPill("RAVV", state.ravvEnabled, BullGreen) { viewModel.toggleRavv() }
+            CompactPill("TSI", state.tsiEnabled, WarnAmber) { viewModel.toggleTsi() }
+            CompactPill("RIT", state.ritEnabled, AccentCyan) { viewModel.toggleRit() }
+        }
+
+        // 3. OHLCV Crosshair Readout Strip
+        if (readoutCandle != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(BgDark)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val p = state.activeMeta.pricePrecision
+                Text("O ${formatPriceShort(readoutCandle.open, p)}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text("H ${formatPriceShort(readoutCandle.high, p)}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text("L ${formatPriceShort(readoutCandle.low, p)}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text("C ${formatPriceShort(readoutCandle.close, p)}", color = if (readoutCandle.close >= readoutCandle.open) BullGreen else BearRed, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                Text(
+                    text = if (readoutCandle.isClosed) "CLOSED" else "FORMING",
+                    color = if (readoutCandle.isClosed) TextSec else AccentCyan,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(utcFmt.format(Date(readoutCandle.openTimeMs)), color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+            }
+        }
+
+        if (state.isLoading || state.isLoadingOlder) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp), color = AccentCyan, trackColor = BorderDark)
+        }
+        state.errorMessage?.let { msg ->
+            Text(msg, color = WarnAmber, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp))
+        }
+
+        // 4. Primary Interactive Compose Canvas Chart (maximum vertical space)
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            TradingChartCanvas(
+                candles = candles,
+                pricePrecision = state.activeMeta.pricePrecision,
+                toolMode = state.toolMode,
+                crosshairIndex = state.crosshairIndex,
+                selection = state.selection,
+                pendingRangeStart = state.pendingRangeStart,
+                ravvSeries = state.ravvSeries,
+                tsiSeries = state.tsiSeries,
+                ritSeries = state.ritSeries,
+                showRavv = state.ravvEnabled,
+                showTsi = state.tsiEnabled,
+                showRit = state.ritEnabled,
+                onCandleTap = viewModel::onCandleTapped,
+                onPriceLevelTap = viewModel::onPriceLevelTapped,
+                onCrosshairChanged = viewModel::updateCrosshairIndex,
+                onRequestOlderHistory = viewModel::loadOlderHistory
+            )
+        }
+
+        HorizontalDivider(color = BorderDark)
+
+        // 5. Selection Mode Toolbar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(PanelDark)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ChartToolMode.entries.forEach { mode ->
+                val icon = when (mode) {
+                    ChartToolMode.BROWSE -> Icons.Default.TouchApp
+                    ChartToolMode.CANDLE -> Icons.Default.CandlestickChart
+                    ChartToolMode.PRICE_LEVEL -> Icons.Default.HorizontalRule
+                    ChartToolMode.RANGE -> Icons.Default.OpenInFull
+                }
+                val selected = state.toolMode == mode
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (selected) AccentCyan.copy(alpha = 0.18f) else BgDark,
+                    border = BorderStroke(1.dp, if (selected) AccentCyan else BorderDark),
+                    modifier = Modifier.clickable { viewModel.setToolMode(mode) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(icon, contentDescription = mode.label, tint = if (selected) AccentCyan else TextSec, modifier = Modifier.size(14.dp))
+                        Text(mode.label, color = if (selected) AccentCyan else TextSec, fontSize = 11.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+                    }
+                }
+            }
+            if (state.selection != null || state.pendingRangeStart != null) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = BearRed.copy(alpha = 0.15f),
+                    border = BorderStroke(1.dp, BearRed.copy(alpha = 0.45f)),
+                    modifier = Modifier.clickable { viewModel.clearSelection() }
+                ) {
+                    Row(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Close, contentDescription = "Clear selection", tint = BearRed, modifier = Modifier.size(14.dp))
+                        Text("Clear", color = BearRed, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        // 6. Contextual Selection Action Sheet / Bar (Capture Now lives directly on the chart!)
+        state.statusNotice?.let { notice ->
+            Text(notice, color = AccentCyan, fontSize = 10.sp, modifier = Modifier.background(PanelDark).fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp))
+        }
+        val sel = state.selection
+        if (sel != null) {
+            Surface(color = PanelDark, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    val summary = when (sel) {
+                        is ChartSelection.CandleSelection -> "CANDLE · ${sel.symbol} ${sel.timeframe.label} · ${if (sel.isClosed) "CLOSED" else "FORMING"} · ${utcFmt.format(Date(sel.openTimeMs))} · C=${formatPriceShort(sel.close, state.activeMeta.pricePrecision)}"
+                        is ChartSelection.PriceLevelSelection -> "PRICE LINE · ${sel.symbol} ${sel.timeframe.label} · ${formatPriceShort(sel.price, state.activeMeta.pricePrecision)} (anchor only — NOT telemetry)"
+                        is ChartSelection.RangeSelection -> "RANGE · ${sel.barCount} bars · gaps=${sel.gapCount} · ${utcFmt.format(Date(sel.startTimestampMs))} → ${utcFmt.format(Date(sel.endTimestampMs))}"
+                    }
+                    Text(summary, color = TextPri, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(onClick = { viewModel.openTelemetryInspector() }) {
+                            Text("Inspect Telemetry", fontSize = 11.sp, color = AccentCyan)
+                        }
+                        if (sel is ChartSelection.CandleSelection) {
+                            OutlinedButton(onClick = { viewModel.captureSelectedObservation() }) {
+                                Text("Capture Now", fontSize = 11.sp, color = BullGreen)
+                            }
+                        }
+                        OutlinedButton(onClick = { viewModel.openCreateRuleHandoff() }) {
+                            Text("Create Rule", fontSize = 11.sp, color = TextPri)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showSymbolDialog) {
+        SymbolPickerDialog(
+            symbols = state.symbols.map { it.symbol },
+            onSelect = { sym ->
+                showSymbolDialog = false
+                viewModel.selectSymbol(sym)
+            },
+            onDismiss = { showSymbolDialog = false }
+        )
+    }
+
+    if (state.showTelemetryDialog) {
+        AlertDialog(
+            containerColor = PanelDark,
+            onDismissRequest = { viewModel.dismissTelemetryInspector() },
+            title = { Text("Telemetry & IPC Status", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("PerpRadarScanner IPC: ${state.ipcHealth.state.label}", color = AccentCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    if (state.ipcHealth.detail.isNotBlank()) {
+                        Text(state.ipcHealth.detail, color = TextSec, fontSize = 11.sp)
+                    }
+                    Text(
+                        text = "Provenance on local chart captures: ${ObservationProvenance.DMIATRL2_CHART_ONLY.name} (until Scanner /snapshot IPC is added). Missing Scanner telemetry is never fabricated from OHLCV.",
+                        color = TextSec,
+                        fontSize = 11.sp
+                    )
+                    Text("OI Status (TSI): ${state.oiCoverage.status.label}", color = WarnAmber, fontSize = 11.sp)
+                    state.oiCoverage.message?.let { Text(it, color = TextSec, fontSize = 10.sp) }
+                    Text("Local chart-only captures saved: ${state.capturedCount}", color = TextPri, fontSize = 11.sp)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.dismissTelemetryInspector() }) { Text("Close", color = AccentCyan) }
+            }
+        )
+    }
+
+    if (state.showCreateRuleHandoff) {
+        AlertDialog(
+            containerColor = PanelDark,
+            onDismissRequest = { viewModel.dismissCreateRuleHandoff() },
+            title = { Text("Create Rule (Part 2 Handoff)", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "Rule Studio & Harvester UI are intentionally deferred to Part 2. Your current ${state.selection?.let { it::class.simpleName } ?: "selection"} on ${state.symbol} ${state.timeframe.label} will seed Part 2's canonical disabled ResearchRule.",
+                    color = TextSec,
+                    fontSize = 12.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.dismissCreateRuleHandoff() }) { Text("OK", color = AccentCyan) }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CompactPill(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (selected) accent.copy(alpha = 0.2f) else BgDark,
+        border = BorderStroke(1.dp, if (selected) accent else BorderDark),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            color = if (selected) accent else TextSec,
+            fontSize = 10.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun SymbolPickerDialog(
+    symbols: List<String>,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(symbols, query) {
+        val q = query.trim().uppercase(Locale.US)
+        if (q.isEmpty()) symbols.take(60) else symbols.filter { it.contains(q) }.take(60)
+    }
+    AlertDialog(
+        containerColor = PanelDark,
+        onDismissRequest = onDismiss,
+        title = { Text("Select Futures Symbol", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text("Search (e.g. BTC, ETH, SOL)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                LazyColumn(modifier = Modifier.height(260.dp)) {
+                    items(filtered, key = { it }) { sym ->
+                        Text(
+                            text = sym,
+                            color = TextPri,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelect(sym) }
+                                .padding(vertical = 8.dp, horizontal = 4.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close", color = AccentCyan) }
+        }
+    )
+}

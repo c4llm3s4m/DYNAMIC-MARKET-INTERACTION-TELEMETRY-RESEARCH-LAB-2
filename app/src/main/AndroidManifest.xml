@@ -2,6 +2,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Public Binance USD-M Futures market data (klines, exchangeInfo, OI history) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <!-- Signature-protected read-only IPC permission exposed by PerpRadarScanner -->
     <uses-permission android:name="com.siam.perpradarscanner.permission.READ_TELEMETRY" />
 

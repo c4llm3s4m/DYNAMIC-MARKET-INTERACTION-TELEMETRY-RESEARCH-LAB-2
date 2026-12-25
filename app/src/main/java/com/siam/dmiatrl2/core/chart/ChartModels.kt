@@ -30,7 +30,157 @@ data class OhlcvCandle(
     val close: Double,
     val volume: Double,
     val isClosed: Boolean
+) {
+    fun isValid(): Boolean =
+        openTimeMs > 0L &&
+            closeTimeMs >= openTimeMs &&
+            open.isFinite() && open > 0.0 &&
+            high.isFinite() && high >= low &&
+            low.isFinite() && low > 0.0 &&
+            close.isFinite() && close > 0.0 &&
+            volume.isFinite() && volume >= 0.0
+}
+
+@Serializable
+data class MarketSymbol(
+    val symbol: String,
+    val baseAsset: String,
+    val quoteAsset: String = "USDT",
+    val contractType: String = "PERPETUAL",
+    val pricePrecision: Int = 2,
+    val tickSize: Double = 0.01
+) {
+    companion object {
+        const val DEFAULT_SYMBOL = "BTCUSDT"
+        val SEED_SYMBOLS = listOf(
+            MarketSymbol("BTCUSDT", "BTC", pricePrecision = 1, tickSize = 0.1),
+            MarketSymbol("ETHUSDT", "ETH", pricePrecision = 2, tickSize = 0.01),
+            MarketSymbol("SOLUSDT", "SOL", pricePrecision = 3, tickSize = 0.001),
+            MarketSymbol("BNBUSDT", "BNB", pricePrecision = 2, tickSize = 0.01),
+            MarketSymbol("XRPUSDT", "XRP", pricePrecision = 4, tickSize = 0.0001)
+        )
+    }
+}
+
+data class CandleGap(
+    val afterOpenTimeMs: Long,
+    val beforeOpenTimeMs: Long,
+    val missingBars: Int
 )
+
+/**
+ * Pure-Kotlin chronological merger keeping closed candles strictly separate from the forming bar.
+ * Never fabricates or interpolates missing intervals — detects and reports them as [CandleGap]s.
+ */
+object CandleWindowMerger {
+    const val CLOSE_SAFETY_BUFFER_MS = 2_000L
+    private const val GAP_TOLERANCE_MS = 1_000L
+
+    fun merge(
+        existing: List<OhlcvCandle>,
+        incoming: List<OhlcvCandle>,
+        timeframe: ChartTimeframe
+    ): MergedCandleWindow {
+        val byOpen = sortedMapOf<Long, OhlcvCandle>()
+        for (c in existing) {
+            if (c.isValid()) byOpen[c.openTimeMs] = c
+        }
+        for (c in incoming) {
+            if (!c.isValid()) continue
+            val prev = byOpen[c.openTimeMs]
+            // Never downgrade a confirmed closed bar back to forming
+            if (prev != null && prev.isClosed && !c.isClosed) continue
+            byOpen[c.openTimeMs] = c
+        }
+
+        val all = byOpen.values.toList()
+        val closed = ArrayList<OhlcvCandle>(all.size)
+        var forming: OhlcvCandle? = null
+        for (c in all) {
+            if (c.isClosed) {
+                closed.add(c)
+            } else {
+                forming = c
+            }
+        }
+        // Only treat forming bar as active if strictly newer than the latest closed candle
+        if (forming != null && closed.isNotEmpty() && forming.openTimeMs <= closed.last().openTimeMs) {
+            forming = null
+        }
+
+        val gaps = ArrayList<CandleGap>()
+        for (i in 1 until all.size) {
+            val prev = all[i - 1]
+            val cur = all[i]
+            val diff = cur.openTimeMs - prev.openTimeMs
+            if (diff > timeframe.durationMs + GAP_TOLERANCE_MS) {
+                val missing = ((diff / timeframe.durationMs) - 1L).toInt().coerceAtLeast(1)
+                gaps.add(CandleGap(prev.openTimeMs, cur.openTimeMs, missing))
+            }
+        }
+        return MergedCandleWindow(
+            closedCandles = closed,
+            formingCandle = forming,
+            gaps = gaps
+        )
+    }
+
+    fun buildCandleSelection(
+        symbol: String,
+        timeframe: ChartTimeframe,
+        candle: OhlcvCandle
+    ): ChartSelection.CandleSelection = ChartSelection.CandleSelection(
+        symbol = symbol,
+        timeframe = timeframe,
+        openTimeMs = candle.openTimeMs,
+        closeTimeMs = candle.closeTimeMs,
+        open = candle.open,
+        high = candle.high,
+        low = candle.low,
+        close = candle.close,
+        volume = candle.volume,
+        isClosed = candle.isClosed
+    )
+
+    fun buildRangeSelection(
+        symbol: String,
+        timeframe: ChartTimeframe,
+        candles: List<OhlcvCandle>,
+        firstOpenTimeMs: Long,
+        secondOpenTimeMs: Long,
+        firstPrice: Double,
+        secondPrice: Double
+    ): ChartSelection.RangeSelection {
+        val lo = minOf(firstOpenTimeMs, secondOpenTimeMs)
+        val hi = maxOf(firstOpenTimeMs, secondOpenTimeMs)
+        val inRange = candles.filter { it.openTimeMs in lo..hi }.sortedBy { it.openTimeMs }
+        var gapCount = 0
+        for (i in 1 until inRange.size) {
+            if (inRange[i].openTimeMs - inRange[i - 1].openTimeMs > timeframe.durationMs + GAP_TOLERANCE_MS) {
+                gapCount++
+            }
+        }
+        return ChartSelection.RangeSelection(
+            symbol = symbol,
+            timeframe = timeframe,
+            startTimestampMs = lo,
+            endTimestampMs = hi,
+            startPrice = if (firstOpenTimeMs <= secondOpenTimeMs) firstPrice else secondPrice,
+            endPrice = if (firstOpenTimeMs <= secondOpenTimeMs) secondPrice else firstPrice,
+            barCount = inRange.size,
+            gapCount = gapCount
+        )
+    }
+}
+
+data class MergedCandleWindow(
+    val closedCandles: List<OhlcvCandle> = emptyList(),
+    val formingCandle: OhlcvCandle? = null,
+    val gaps: List<CandleGap> = emptyList()
+) {
+    fun allAscending(): List<OhlcvCandle> =
+        if (formingCandle != null) closedCandles + formingCandle else closedCandles
+}
 
 /**
  * Canonical chart selection contract.
