@@ -11,11 +11,15 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.Dns
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -55,9 +59,14 @@ object BinanceKlineWsParser {
     const val MAX_BACKOFF_MS = 30_000L
     const val JITTER_FRACTION = 0.20
 
-    /** Parses a Binance USD-M Futures kline WebSocket JSON frame including server event time `E`. */
+    /**
+     * Parses a Binance USD-M Futures kline WebSocket JSON frame including server event time `E`.
+     * Supports both `/market/ws/{symbol}@kline_{tf}` (direct payload) and
+     * `/market/stream?streams=...` (combined `{"stream":...,"data":{...}}` envelope).
+     */
     fun parseKlineFrame(rawJson: String): ParsedKlineFrame? {
-        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val outer = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val root = runCatching { outer["data"]?.jsonObject }.getOrNull() ?: outer
         val eventTimeMs = root["E"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
         val k = runCatching { root["k"]?.jsonObject }.getOrNull() ?: return null
 
@@ -217,8 +226,29 @@ object BinanceKlineWsParser {
         }
     }
 
+    /**
+     * Official post-April-2026 Binance USD-M Futures routed market data endpoint.
+     * Legacy unrouted `/ws/...` silently stopped pushing kline frames on 2026-04-23.
+     */
     fun streamUrl(symbol: String, timeframe: ChartTimeframe): String =
-        "wss://fstream.binance.com/ws/${symbol.trim().lowercase(Locale.US)}@kline_${timeframe.apiValue}"
+        "wss://fstream.binance.com/market/stream?streams=${symbol.trim().lowercase(Locale.US)}@kline_${timeframe.apiValue}"
+
+    /**
+     * Prefers IPv4 records ahead of IPv6/NAT64 addresses (avoiding 64:ff9b:: stalls)
+     * and rotates the starting IPv4 entry on each attempt so reconnects spread across
+     * Binance edge nodes instead of repeatedly retrying a degraded IP.
+     */
+    internal fun preferIpv4AndRotate(addresses: List<InetAddress>, attempt: Int): List<InetAddress> {
+        val v4 = addresses.filterIsInstance<Inet4Address>()
+        val v6 = addresses.filterNot { it is Inet4Address }
+        val rotatedV4 = if (v4.size <= 1) {
+            v4
+        } else {
+            val shift = ((attempt % v4.size) + v4.size) % v4.size
+            v4.drop(shift) + v4.take(shift)
+        }
+        return rotatedV4 + v6
+    }
 }
 
 /**
@@ -236,12 +266,9 @@ class BinanceKlineWebSocketManager(
     private val onKlineUpdate: (symbol: String, timeframe: ChartTimeframe, candle: OhlcvCandle) -> Unit,
     private val onGapFillNeeded: (symbol: String, timeframe: ChartTimeframe) -> Unit = { _, _ -> },
     private val onServerTimeOffset: (Long) -> Unit = {},
+    private val onLog: (String) -> Unit = {},
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS) // required for long-lived WebSocket
-        .build()
+    private val client: OkHttpClient = defaultOkHttpClient()
 ) {
     @Volatile
     private var activeSocket: WebSocket? = null
@@ -251,6 +278,8 @@ class BinanceKlineWebSocketManager(
     private var activeTimeframe: ChartTimeframe? = null
     @Volatile
     private var currentState: LiveStreamState = LiveStreamState.IDLE
+    @Volatile
+    private var hasOpenedCurrentSocket: Boolean = false
 
     private val isStopped = AtomicBoolean(true)
     private val attemptCount = AtomicInteger(0)
@@ -332,18 +361,22 @@ class BinanceKlineWebSocketManager(
         val url = BinanceKlineWsParser.streamUrl(symbol, timeframe)
         val req = Request.Builder().url(url).build()
         val now = clockMs()
+        hasOpenedCurrentSocket = false
         connectedAtMs.set(now)
         lastTickAtMs.set(now)
+        onLog("CONNECT $url")
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!isCallbackValid(webSocket)) {
-                    webSocket.close(1000, "stale")
+                    webSocket.cancel()
                     return
                 }
+                hasOpenedCurrentSocket = true
                 connectedAtMs.set(clockMs())
                 lastTickAtMs.set(clockMs())
-                emitState(LiveStreamState.LIVE)
+                onLog("OPEN $url (HTTP ${response.code})")
+                // Stay CONNECTING until the first valid kline frame arrives so a silent socket never shows Live
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -351,6 +384,7 @@ class BinanceKlineWebSocketManager(
                 val parsed = BinanceKlineWsParser.parseKlineFrame(text)
                 if (parsed != null) {
                     val now = clockMs()
+                    hasOpenedCurrentSocket = true
                     attemptCount.set(0)
                     lastTickAtMs.set(now)
                     BinanceKlineWsParser.computeServerTimeOffsetMs(parsed.eventTimeMs, now)
@@ -362,21 +396,26 @@ class BinanceKlineWebSocketManager(
                 } else if (text.contains("\"result\":null")) {
                     // Valid server ACK resets backoff counter
                     attemptCount.set(0)
+                } else {
+                    onLog("UNPARSED $symbol ${timeframe.apiValue}: ${text.take(120)}")
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 if (!isCallbackValid(webSocket)) return
+                onLog("CLOSING $symbol ${timeframe.apiValue} code=$code reason=$reason")
                 webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!isCallbackValid(webSocket)) return
+                onLog("CLOSED $symbol ${timeframe.apiValue} code=$code reason=$reason")
                 scheduleReconnect(symbol, timeframe)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!isCallbackValid(webSocket)) return
+                onLog("FAIL $symbol ${timeframe.apiValue} code=${response?.code} err=${t.javaClass.simpleName}: ${t.message}")
                 scheduleReconnect(symbol, timeframe)
             }
         }
@@ -389,6 +428,7 @@ class BinanceKlineWebSocketManager(
         closeActiveSocketSilently()
         val nextAttempt = attemptCount.incrementAndGet()
         val waitMs = BinanceKlineWsParser.computeBackoffDelayMs(nextAttempt)
+        onLog("RECONNECT $symbol ${timeframe.apiValue} attempt=$nextAttempt wait=${waitMs}ms silent=${clockMs() - lastTickAtMs.get()}ms")
         emitState(if (nextAttempt >= 4) LiveStreamState.OFFLINE else LiveStreamState.RECONNECTING)
         reconnectJob?.cancel()
         reconnectJob = scope.launch(Dispatchers.IO) {
@@ -410,7 +450,8 @@ class BinanceKlineWebSocketManager(
                 val now = clockMs()
                 val silentMs = now - lastTickAtMs.get()
                 val uptimeMs = now - connectedAtMs.get()
-                if (activeSocket != null && (silentMs > STALE_TICK_TIMEOUT_MS || uptimeMs >= MAX_SESSION_UPTIME_MS)) {
+                val timeoutMs = if (hasOpenedCurrentSocket) STALE_TICK_TIMEOUT_MS else HANDSHAKE_TIMEOUT_MS
+                if (activeSocket != null && (silentMs > timeoutMs || uptimeMs >= MAX_SESSION_UPTIME_MS)) {
                     scheduleReconnect(sym, tf)
                 }
             }
@@ -420,7 +461,9 @@ class BinanceKlineWebSocketManager(
     private fun closeActiveSocketSilently() {
         val old = activeSocket
         activeSocket = null
-        runCatching { old?.close(1000, "switch") }
+        hasOpenedCurrentSocket = false
+        // Cancel immediately so a stalled HTTP 101 handshake never lingers and competes on reconnect
+        runCatching { old?.cancel() }
     }
 
     private fun emitState(next: LiveStreamState) {
@@ -429,8 +472,25 @@ class BinanceKlineWebSocketManager(
     }
 
     companion object {
-        const val WATCHDOG_INTERVAL_MS = 5_000L
+        const val WATCHDOG_INTERVAL_MS = 2_000L
+        const val HANDSHAKE_TIMEOUT_MS = 6_000L
         const val STALE_TICK_TIMEOUT_MS = 30_000L
         const val MAX_SESSION_UPTIME_MS = (23L * 60L + 50L) * 60_000L // 23h 50m (before Binance 24h drop)
+
+        private val dnsRotation = AtomicInteger(0)
+
+        fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            // Force HTTP/1.1: OkHttp WebSocket upgrade requires HTTP/1.1 and avoids HTTP/2 stalls
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> {
+                    val addrs = Dns.SYSTEM.lookup(hostname)
+                    return BinanceKlineWsParser.preferIpv4AndRotate(addrs, dnsRotation.getAndIncrement())
+                }
+            })
+            .pingInterval(20, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS) // required for long-lived WebSocket
+            .build()
     }
 }

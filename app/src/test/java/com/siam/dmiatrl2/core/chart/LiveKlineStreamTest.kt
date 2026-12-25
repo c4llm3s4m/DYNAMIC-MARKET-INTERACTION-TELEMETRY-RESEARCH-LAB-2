@@ -110,7 +110,16 @@ class LiveKlineStreamTest {
         assertEquals("00:45", BinanceKlineWsParser.formatCountdown(45_000L))
         assertEquals("04:59", BinanceKlineWsParser.formatCountdown(299_000L))
         assertEquals("01:05:09", BinanceKlineWsParser.formatCountdown(3_909_000L))
-        assertEquals("wss://fstream.binance.com/ws/btcusdt@kline_1m", BinanceKlineWsParser.streamUrl("BTCUSDT", ChartTimeframe.M1))
+        assertEquals(
+            "wss://fstream.binance.com/market/stream?streams=btcusdt@kline_1m",
+            BinanceKlineWsParser.streamUrl("BTCUSDT", ChartTimeframe.M1)
+        )
+        // Verify combined /market/stream envelope unwrapping
+        val combined = """{"stream":"btcusdt@kline_1m","data":${frame(closed = false, takerBuyV = "55.5")}}"""
+        val parsedCombined = BinanceKlineWsParser.parseKlineFrame(combined)
+        assertNotNull(parsedCombined)
+        assertEquals(55.5, parsedCombined!!.candle.takerBuyBaseVolume!!, 1e-6)
+        assertEquals(1_735_200_030_000L, parsedCombined.eventTimeMs)
     }
 
     @Test
@@ -143,6 +152,29 @@ class LiveKlineStreamTest {
         // Bogus skew > 10 minutes must be rejected cleanly
         assertNull(BinanceKlineWsParser.computeServerTimeOffsetMs(1_735_200_030_000L, 1_735_202_000_000L))
         assertNull(BinanceKlineWsParser.computeServerTimeOffsetMs(null, 1_735_200_030_000L))
+    }
+
+    @Test
+    fun preferIpv4AndRotate_sortsV4FirstAndRotatesAcrossAttempts() {
+        val v6a = java.net.InetAddress.getByName("64:ff9b::39b6:7723")
+        val v6b = java.net.InetAddress.getByName("64:ff9b::34c4:5edb")
+        val v4a = java.net.InetAddress.getByName("54.250.105.133")
+        val v4b = java.net.InetAddress.getByName("13.158.195.11")
+        val v4c = java.net.InetAddress.getByName("43.206.170.58")
+        val mixed = listOf(v6a, v6b, v4a, v4b, v4c)
+
+        val r0 = BinanceKlineWsParser.preferIpv4AndRotate(mixed, 0)
+        assertEquals(listOf(v4a, v4b, v4c, v6a, v6b), r0)
+
+        val r1 = BinanceKlineWsParser.preferIpv4AndRotate(mixed, 1)
+        assertEquals(listOf(v4b, v4c, v4a, v6a, v6b), r1)
+
+        val r3 = BinanceKlineWsParser.preferIpv4AndRotate(mixed, 3)
+        assertEquals(listOf(v4a, v4b, v4c, v6a, v6b), r3)
+
+        // IPv6-only fallback stays intact
+        assertEquals(listOf(v6a, v6b), BinanceKlineWsParser.preferIpv4AndRotate(listOf(v6a, v6b), 2))
+        assertTrue(BinanceKlineWebSocketManager.HANDSHAKE_TIMEOUT_MS < BinanceKlineWebSocketManager.STALE_TICK_TIMEOUT_MS)
     }
 
     @Test

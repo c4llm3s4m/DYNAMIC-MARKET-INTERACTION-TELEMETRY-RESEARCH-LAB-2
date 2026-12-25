@@ -119,7 +119,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         },
         onServerTimeOffset = { offsetMs ->
             _uiState.update { it.copy(serverTimeOffsetMs = offsetMs) }
-        }
+        },
+        onLog = { msg -> android.util.Log.w("DMIATRL2_WS", msg) }
     )
 
     private val memoryCandles = LinkedHashMap<String, List<OhlcvCandle>>()
