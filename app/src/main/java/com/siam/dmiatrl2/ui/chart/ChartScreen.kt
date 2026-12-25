@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CandlestickChart
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
@@ -292,6 +293,16 @@ fun ChartScreen(
                     }
                 }
             }
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = BgDark,
+                border = BorderStroke(1.dp, BorderDark),
+                modifier = Modifier.clickable { viewModel.openSavedCaptures() }
+            ) {
+                Row(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Captures (${state.capturedCount})", color = TextPri, fontSize = 11.sp)
+                }
+            }
             if (state.selection != null || state.pendingRangeStart != null) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
@@ -395,7 +406,57 @@ fun ChartScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { viewModel.dismissTelemetryInspector() }) { Text("Close", color = AccentCyan) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = {
+                        viewModel.dismissTelemetryInspector()
+                        viewModel.openSavedCaptures()
+                    }) { Text("Browse (${state.capturedCount})", color = BullGreen) }
+                    TextButton(onClick = { viewModel.dismissTelemetryInspector() }) { Text("Close", color = AccentCyan) }
+                }
+            }
+        )
+    }
+
+    if (state.showSavedCapturesDialog) {
+        AlertDialog(
+            containerColor = PanelDark,
+            onDismissRequest = { viewModel.dismissSavedCaptures() },
+            title = { Text("Saved Chart Captures (${state.savedObservations.size})", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                if (state.savedObservations.isEmpty()) {
+                    Text("No saved chart observations yet. Select a candle and tap Capture Now.", color = TextSec, fontSize = 12.sp)
+                } else {
+                    LazyColumn(modifier = Modifier.height(300.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(state.savedObservations, key = { it.observationId }) { rec ->
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = BgDark,
+                                border = BorderStroke(1.dp, BorderDark),
+                                modifier = Modifier.fillMaxWidth().clickable { viewModel.reopenSavedObservation(rec) }
+                            ) {
+                                Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            "${rec.symbol} · ${rec.timeframe.label} · ${if (rec.isClosed) "CLOSED" else "FORMING"}",
+                                            color = TextPri, fontSize = 11.sp, fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            "C=${formatPriceShort(rec.close, state.activeMeta.pricePrecision)} · ${utcCompactFmt.format(Date(rec.barOpenTimeMs))} · ${rec.provenance.label}",
+                                            color = if (rec.provenance == ObservationProvenance.SCANNER_IPC_LIVE) BullGreen else WarnAmber,
+                                            fontSize = 9.5.sp, fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    IconButton(onClick = { viewModel.deleteSavedObservation(rec.observationId) }, modifier = Modifier.size(28.dp)) {
+                                        Icon(Icons.Default.Delete, contentDescription = "Delete capture", tint = BearRed, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.dismissSavedCaptures() }) { Text("Close", color = AccentCyan) }
             }
         )
     }

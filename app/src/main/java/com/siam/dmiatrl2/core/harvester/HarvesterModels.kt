@@ -96,6 +96,7 @@ data class TrackedOutcome(
     val eventId: String,
     val ruleId: String,
     val ruleRevision: Int,
+    val ruleName: String? = null,
     val direction: RuleDirection,
     val symbol: String,
     val timeframe: ChartTimeframe,
@@ -110,5 +111,9 @@ data class TrackedOutcome(
     val directionalReturnPct: Double? = null,
     val mfePct: Double? = null,
     val maePct: Double? = null,
+    val mfeAtMs: Long? = null,
+    val maeAtMs: Long? = null,
+    val minutesToMfe: Double? = null,
+    val minutesToMae: Double? = null,
     val missingFields: List<String> = emptyList()
 )

@@ -261,6 +261,31 @@ class SqliteChartStore(context: Context) :
         }
     }
 
+    suspend fun loadChartObservations(limit: Int = 200): List<ChartObservationRecord> =
+        withContext(Dispatchers.IO) {
+            val out = ArrayList<ChartObservationRecord>()
+            readableDatabase.rawQuery(
+                "SELECT payload_json FROM $TABLE_CHART_OBS ORDER BY captured_at_ms DESC LIMIT ?",
+                arrayOf(limit.coerceIn(1, 500).toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    runCatching {
+                        json.decodeFromString(ChartObservationRecord.serializer(), c.getString(0))
+                    }.getOrNull()?.let(out::add)
+                }
+            }
+            out
+        }
+
+    suspend fun deleteChartObservation(observationId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            writableDatabase.delete(
+                TABLE_CHART_OBS,
+                "observation_id = ?",
+                arrayOf(observationId)
+            ) > 0
+        }
+
     companion object {
         private const val DB_NAME = "dmiatrl2_chart.db"
         private const val DB_VERSION = 1

@@ -7,18 +7,24 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -27,12 +33,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
 import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
 import com.siam.dmiatrl2.core.harvester.TrajectoryRole
@@ -49,8 +58,9 @@ private val BearRed = Color(0xFFEA3943)
 private val WarnAmber = Color(0xFFF59E0B)
 
 /**
- * Compact Scanner-style selectable pre/post trajectory table (`t-N ... t0 ... t+N`).
- * Every row is individually selectable to inspect telemetry or seed Method 3.
+ * Wide Scanner-style selectable pre/post trajectory modal sheet (`t-N ... t0 ... t+N`).
+ * Displays core scores, OI/flow, SMPE_RATIO, EFFORT_RATIO, VOL_SCALE, compact boolean flags,
+ * and exact missing-field names for the selected row.
  */
 @Composable
 fun TrajectoryTableDialog(
@@ -63,126 +73,195 @@ fun TrajectoryTableDialog(
     val t0Ms = remember(ordered) { ordered.firstOrNull { it.role == TrajectoryRole.TRIGGER }?.timestampMs ?: event.triggerTimestampMs }
     val hScroll = rememberScrollState()
 
-    AlertDialog(
-        containerColor = PanelDark,
+    Dialog(
         onDismissRequest = onDismiss,
-        title = {
-            Column {
-                Text(
-                    "${event.symbol} · ${event.timeframe.label} Trajectory",
-                    color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold
-                )
-                Text(
-                    "Status: ${event.recordingStatus.label} · PRE ${ordered.count { it.role == TrajectoryRole.PRE }}/${event.targetPrePoints} · POST ${ordered.count { it.role == TrajectoryRole.POST }}/${event.targetPostPoints} · ${event.provenance.label}",
-                    color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
-                )
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDark)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+        ) {
+            // Sheet Header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PanelDark)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "${event.symbol} · ${event.timeframe.label} Trajectory",
+                        color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        "Status: ${event.recordingStatus.label} · PRE ${ordered.count { it.role == TrajectoryRole.PRE }}/${event.targetPrePoints} · POST ${ordered.count { it.role == TrajectoryRole.POST }}/${event.targetPostPoints} · ${event.provenance.label}",
+                        color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Close trajectory", tint = TextSec)
+                }
             }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (ordered.isEmpty()) {
-                    Text("No trajectory observations recorded.", color = TextSec, fontSize = 12.sp)
-                } else {
-                    Column(modifier = Modifier.fillMaxWidth().horizontalScroll(hScroll)) {
-                        // Header row
-                        Row(
-                            modifier = Modifier.background(BgDark).padding(vertical = 4.dp, horizontal = 4.dp)
-                        ) {
-                            HeaderCell("Step", 44)
-                            HeaderCell("Phs", 38)
-                            HeaderCell("Δs", 44)
-                            HeaderCell("Price", 70)
-                            HeaderCell("STR", 36)
-                            HeaderCell("TAC", 36)
-                            HeaderCell("INV", 36)
-                            HeaderCell("CRD", 36)
-                            HeaderCell("TRD", 36)
-                            HeaderCell("OI%", 52)
-                            HeaderCell("FLW%", 52)
-                            HeaderCell("Stage", 86)
-                            HeaderCell("OI Reg", 92)
-                            HeaderCell("Flow Reg", 92)
-                        }
-                        HorizontalDivider(color = BorderDark)
-                        LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
-                            itemsIndexed(ordered) { idx, pt ->
-                                val isSel = selectedIdx == idx
-                                val roleColor = when (pt.role) {
-                                    TrajectoryRole.PRE -> TextSec
-                                    TrajectoryRole.TRIGGER -> AccentCyan
-                                    TrajectoryRole.POST -> WarnAmber
-                                }
-                                val rowBg = when {
-                                    isSel -> AccentCyan.copy(alpha = 0.22f)
-                                    pt.role == TrajectoryRole.TRIGGER -> AccentCyan.copy(alpha = 0.08f)
-                                    else -> Color.Transparent
-                                }
-                                val stepLbl = when {
-                                    pt.stepOffset == 0 -> "t0"
-                                    pt.stepOffset > 0 -> "t+${pt.stepOffset}"
-                                    else -> "t${pt.stepOffset}"
-                                }
-                                val deltaSec = if (t0Ms > 0L && pt.timestampMs > 0L) (pt.timestampMs - t0Ms) / 1000L else 0L
-                                Row(
-                                    modifier = Modifier
-                                        .background(rowBg)
-                                        .clickable { selectedIdx = idx }
-                                        .padding(vertical = 5.dp, horizontal = 4.dp)
-                                ) {
-                                    DataCell(stepLbl, 44, roleColor, bold = true)
-                                    DataCell(pt.role.name.take(3), 38, roleColor)
-                                    DataCell("${if (deltaSec > 0) "+" else ""}${deltaSec}s", 44, TextSec)
-                                    DataCell(pt.price?.let { String.format(Locale.US, "%.2f", it) } ?: "—", 70, TextPri)
-                                    DataCell(fmtInt(pt.numericValues["STRUCT"]), 36, TextPri)
-                                    DataCell(fmtInt(pt.numericValues["TACT"]), 36, TextPri)
-                                    DataCell(fmtInt(pt.numericValues["INV"]), 36, TextPri)
-                                    DataCell(fmtInt(pt.numericValues["CROWD"]), 36, TextPri)
-                                    DataCell(fmtInt(pt.numericValues["TRADE"]), 36, TextPri)
-                                    DataCell(fmtPct(pt.numericValues["OI_DELTA_PCT"]), 52, TextPri)
-                                    DataCell(fmtPct(pt.numericValues["DELTA_PCT"]), 52, TextPri)
-                                    DataCell(pt.enumValues["CONFIRMED_STAGE"] ?: "—", 86, TextSec)
-                                    DataCell(pt.enumValues["OI_REGIME"] ?: "—", 92, TextSec)
-                                    DataCell(pt.enumValues["FLOW_REGIME"] ?: "—", 92, TextSec)
-                                }
-                                HorizontalDivider(color = BorderDark.copy(alpha = 0.5f))
-                            }
-                        }
-                    }
+            HorizontalDivider(color = BorderDark)
 
-                    // Selected Row Action Bar
-                    val selPt = selectedIdx?.let { ordered.getOrNull(it) }
-                    if (selPt != null) {
-                        val stepLbl = when {
-                            selPt.stepOffset == 0 -> "t0"
-                            selPt.stepOffset > 0 -> "t+${selPt.stepOffset}"
-                            else -> "t${selPt.stepOffset}"
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = BgDark,
-                            border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.5f)),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    "Selected Row: $stepLbl (${selPt.role.label}) · ${selPt.numericValues.size} nums · ${selPt.enumValues.size} enums · ${selPt.booleanValues.size} bools · missing=${selPt.missingFields.size}",
-                                    color = AccentCyan, fontSize = 10.sp, fontWeight = FontWeight.SemiBold
-                                )
-                                Button(onClick = { onCreateRuleFromRow(selPt) }) {
-                                    Text("Create Rule from $stepLbl (Disabled Draft)", fontSize = 11.sp)
-                                }
+            if (ordered.isEmpty()) {
+                Text(
+                    "No trajectory observations recorded.",
+                    color = TextSec, fontSize = 12.sp,
+                    modifier = Modifier.padding(16.dp)
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .horizontalScroll(hScroll)
+                ) {
+                    // Header row (18 columns)
+                    Row(
+                        modifier = Modifier
+                            .background(PanelDark)
+                            .padding(vertical = 6.dp, horizontal = 8.dp)
+                    ) {
+                        HeaderCell("Step", 44)
+                        HeaderCell("Phs", 38)
+                        HeaderCell("Δs", 46)
+                        HeaderCell("Price", 76)
+                        HeaderCell("STR", 38)
+                        HeaderCell("TAC", 38)
+                        HeaderCell("INV", 38)
+                        HeaderCell("CRD", 38)
+                        HeaderCell("TRD", 38)
+                        HeaderCell("OI%", 56)
+                        HeaderCell("FLW%", 56)
+                        HeaderCell("SMPE", 48)
+                        HeaderCell("EFF", 46)
+                        HeaderCell("VOL", 46)
+                        HeaderCell("Flags", 82)
+                        HeaderCell("Stage", 104)
+                        HeaderCell("OI Reg", 106)
+                        HeaderCell("Flow Reg", 106)
+                    }
+                    HorizontalDivider(color = BorderDark)
+                    LazyColumn(modifier = Modifier.weight(1f)) {
+                        itemsIndexed(ordered) { idx, pt ->
+                            val isSel = selectedIdx == idx
+                            val roleColor = when (pt.role) {
+                                TrajectoryRole.PRE -> TextSec
+                                TrajectoryRole.TRIGGER -> AccentCyan
+                                TrajectoryRole.POST -> WarnAmber
                             }
+                            val rowBg = when {
+                                isSel -> AccentCyan.copy(alpha = 0.22f)
+                                pt.role == TrajectoryRole.TRIGGER -> AccentCyan.copy(alpha = 0.08f)
+                                else -> Color.Transparent
+                            }
+                            val stepLbl = when {
+                                pt.stepOffset == 0 -> "t0"
+                                pt.stepOffset > 0 -> "t+${pt.stepOffset}"
+                                else -> "t${pt.stepOffset}"
+                            }
+                            val deltaSec = if (t0Ms > 0L && pt.timestampMs > 0L) (pt.timestampMs - t0Ms) / 1000L else 0L
+                            val flags = formatFlagsCompact(pt.booleanValues)
+                            Row(
+                                modifier = Modifier
+                                    .background(rowBg)
+                                    .clickable { selectedIdx = idx }
+                                    .padding(vertical = 7.dp, horizontal = 8.dp)
+                            ) {
+                                DataCell(stepLbl, 44, roleColor, bold = true)
+                                DataCell(pt.role.name.take(3), 38, roleColor)
+                                DataCell("${if (deltaSec > 0) "+" else ""}${deltaSec}s", 46, TextSec)
+                                DataCell(pt.price?.let { String.format(Locale.US, "%.2f", it) } ?: "—", 76, TextPri)
+                                DataCell(fmtInt(pt.numericValues["STRUCT"]), 38, TextPri)
+                                DataCell(fmtInt(pt.numericValues["TACT"]), 38, TextPri)
+                                DataCell(fmtInt(pt.numericValues["INV"]), 38, TextPri)
+                                DataCell(fmtInt(pt.numericValues["CROWD"]), 38, TextPri)
+                                DataCell(fmtInt(pt.numericValues["TRADE"]), 38, TextPri)
+                                DataCell(fmtPct(pt.numericValues["OI_DELTA_PCT"]), 56, TextPri)
+                                DataCell(fmtPct(pt.numericValues["DELTA_PCT"]), 56, TextPri)
+                                DataCell(fmtDec(pt.numericValues["SMPE_RATIO"]), 48, TextPri)
+                                DataCell(fmtDec(pt.numericValues["EFFORT_RATIO"]), 46, TextPri)
+                                DataCell(fmtDec(pt.numericValues["VOL_SCALE"]), 46, TextPri)
+                                DataCell(flags, 82, if (flags == "—") TextSec else BullGreen)
+                                DataCell(pt.enumValues["CONFIRMED_STAGE"] ?: "—", 104, TextSec)
+                                DataCell(pt.enumValues["OI_REGIME"] ?: "—", 106, TextSec)
+                                DataCell(pt.enumValues["FLOW_REGIME"] ?: "—", 106, TextSec)
+                            }
+                            HorizontalDivider(color = BorderDark.copy(alpha = 0.5f))
                         }
-                    } else {
-                        Text("Tap any row (t-N, t0, t+N) to inspect telemetry or seed Method 3.", color = TextSec, fontSize = 10.sp)
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close", color = AccentCyan) }
+
+            // Bottom Selected Row Inspector & Method 3 Trigger
+            HorizontalDivider(color = BorderDark)
+            Surface(color = PanelDark, modifier = Modifier.fillMaxWidth()) {
+                val selPt = selectedIdx?.let { ordered.getOrNull(it) }
+                if (selPt != null) {
+                    val stepLbl = when {
+                        selPt.stepOffset == 0 -> "t0"
+                        selPt.stepOffset > 0 -> "t+${selPt.stepOffset}"
+                        else -> "t${selPt.stepOffset}"
+                    }
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text(
+                            "Selected Row: $stepLbl (${selPt.role.label}) · ${selPt.numericValues.size} nums · ${selPt.enumValues.size} enums · ${selPt.booleanValues.size} bools",
+                            color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold
+                        )
+                        val trueBools = selPt.booleanValues.filterValues { it }.keys.sorted()
+                        if (trueBools.isNotEmpty()) {
+                            Text(
+                                "Active Flags: ${trueBools.joinToString(", ")}",
+                                color = BullGreen, fontSize = 10.sp, fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        if (selPt.missingFields.isNotEmpty()) {
+                            Text(
+                                "Missing (${selPt.missingFields.size}): ${selPt.missingFields.joinToString(", ")}",
+                                color = WarnAmber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace
+                            )
+                        } else {
+                            Text("Missing: none", color = TextSec, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onCreateRuleFromRow(selPt) }) {
+                                Text("Create Rule from $stepLbl (Disabled Draft)", fontSize = 11.sp)
+                            }
+                            TextButton(onClick = onDismiss) { Text("Close", color = TextSec) }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Tap any row (t-N, t0, t+N) to inspect flags, missing fields, or seed Method 3.",
+                            color = TextSec, fontSize = 10.sp, modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onDismiss) { Text("Close", color = AccentCyan) }
+                    }
+                }
+            }
         }
-    )
+    }
+}
+
+private fun formatFlagsCompact(bools: Map<String, Boolean>): String {
+    val tags = ArrayList<String>(4)
+    if (bools["IS_CLEAN_BULL"] == true) tags.add("CB")
+    if (bools["IS_CLEAN_BEAR"] == true) tags.add("CR")
+    if (bools["IS_A_PLUS_LONG"] == true) tags.add("A+L")
+    if (bools["IS_A_PLUS_SHORT"] == true) tags.add("A+S")
+    if (bools["IS_CHOPPY"] == true) tags.add("CHP")
+    if (bools["IS_DEAD_MARKET"] == true) tags.add("DM")
+    if (bools["IS_LEVERAGED_STANDOFF"] == true) tags.add("LS")
+    return if (tags.isEmpty()) "—" else tags.joinToString(" ")
 }
 
 @Composable
@@ -190,7 +269,7 @@ private fun HeaderCell(text: String, widthDp: Int) {
     Text(
         text = text,
         color = TextSec,
-        fontSize = 9.sp,
+        fontSize = 9.5.sp,
         fontWeight = FontWeight.Bold,
         fontFamily = FontFamily.Monospace,
         modifier = Modifier.width(widthDp.dp)
@@ -202,7 +281,7 @@ private fun DataCell(text: String, widthDp: Int, color: Color, bold: Boolean = f
     Text(
         text = text,
         color = color,
-        fontSize = 9.sp,
+        fontSize = 9.5.sp,
         fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
         fontFamily = FontFamily.Monospace,
         maxLines = 1,
@@ -212,3 +291,4 @@ private fun DataCell(text: String, widthDp: Int, color: Color, bold: Boolean = f
 
 private fun fmtInt(v: Double?): String = v?.let { it.toInt().toString() } ?: "—"
 private fun fmtPct(v: Double?): String = v?.let { String.format(Locale.US, "%+.2f", it) } ?: "—"
+private fun fmtDec(v: Double?): String = v?.let { String.format(Locale.US, "%.2f", it) } ?: "—"

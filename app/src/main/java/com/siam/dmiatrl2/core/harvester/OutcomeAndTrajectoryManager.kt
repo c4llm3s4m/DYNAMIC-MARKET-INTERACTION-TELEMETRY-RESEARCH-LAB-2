@@ -182,40 +182,74 @@ object ScannerHarvesterMapper {
         return lines.drop(1).mapNotNull { line ->
             val cols = StreamingMlHarvestImporter.parseCsvLine(line)
             fun cell(name: String): String? = idx[name]?.let { cols.getOrNull(it)?.trim() }?.takeIf { it.isNotEmpty() }
-            val id = cell("id") ?: return@mapNotNull null
+            fun numAny(vararg names: String): Double? = names.firstNotNullOfOrNull { cell(it)?.toDoubleOrNull()?.takeIf { d -> d.isFinite() } }
+            fun longAny(vararg names: String): Long? = names.firstNotNullOfOrNull { cell(it)?.toLongOrNull() }
+
+            val id = cell("id") ?: cell("outcomeId") ?: return@mapNotNull null
             val symbol = cell("symbol") ?: return@mapNotNull null
             val tfStr = cell("timeframe") ?: "5m"
             val tf = ChartTimeframe.entries.firstOrNull { it.apiValue.equals(tfStr, ignoreCase = true) } ?: ChartTimeframe.M5
-            val entryPrice = cell("entryPrice")?.toDoubleOrNull() ?: 0.0
-            val resolvedPrice = cell("resolvedPrice")?.toDoubleOrNull()
+            val entryPrice = cell("entryPrice")?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: 0.0
+            val resolvedPrice = cell("resolvedPrice")?.toDoubleOrNull()?.takeIf { it.isFinite() }
             val isResolved = cell("isResolved").equals("true", ignoreCase = true)
+            val triggeredAtMs = longAny("triggeredAtMs") ?: 0L
             val expectedSide = cell("expectedSide")?.uppercase(Locale.US)
             val dir = when (expectedSide) {
                 "LONG", "BULLISH" -> RuleDirection.BULLISH
                 "SHORT", "BEARISH" -> RuleDirection.BEARISH
                 else -> RuleDirection.NEUTRAL
             }
-            val rawRet = cell("forwardReturnPct")?.toDoubleOrNull()
-            val dirRet = if (dir == RuleDirection.NEUTRAL) null else cell("directionalReturnPct")?.toDoubleOrNull() ?: rawRet?.let {
+            val rawRet = cell("forwardReturnPct")?.toDoubleOrNull()?.takeIf { it.isFinite() }
+            val dirRet = if (dir == RuleDirection.NEUTRAL) null else cell("directionalReturnPct")?.toDoubleOrNull()?.takeIf { it.isFinite() } ?: rawRet?.let {
                 if (dir == RuleDirection.BEARISH) -it else it
             }
+            val mfePct = numAny("maxFavorableExcursionPct", "mfePct")
+            val maePct = numAny("maxAdverseExcursionPct", "maePct")
+            val mfeAtMs = longAny("mfeAtMs")?.takeIf { it > 0L }
+            val maeAtMs = longAny("maeAtMs")?.takeIf { it > 0L }
+            val minutesToMfe = numAny("minutesToMfe") ?: if (mfeAtMs != null && triggeredAtMs > 0L) {
+                ((mfeAtMs - triggeredAtMs) / 60_000.0).coerceAtLeast(0.0)
+            } else null
+            val minutesToMae = numAny("minutesToMae") ?: if (maeAtMs != null && triggeredAtMs > 0L) {
+                ((maeAtMs - triggeredAtMs) / 60_000.0).coerceAtLeast(0.0)
+            } else null
+
+            val missing = ArrayList<String>()
+            if (isResolved && resolvedPrice == null) missing.add("resolvedPrice")
+            if (mfePct == null) missing.add("MFE")
+            if (maePct == null) missing.add("MAE")
+            if (mfePct != null && minutesToMfe == null) missing.add("minutesToMfe")
+            if (maePct != null && minutesToMae == null) missing.add("minutesToMae")
+            if (numAny("oiDeltaPct") == null) missing.add("oiDeltaPct")
+            if (numAny("closedDeltaPct") == null) missing.add("closedDeltaPct")
+            if (numAny("effortRatio") == null) missing.add("effortRatio")
+            if (numAny("volScale") == null) missing.add("volScale")
+
             TrackedOutcome(
                 outcomeId = id,
-                eventId = id,
+                eventId = cell("matchedEventId") ?: id,
                 ruleId = cell("ruleId").orEmpty(),
                 ruleRevision = 1,
+                ruleName = cell("ruleName"),
                 direction = dir,
                 symbol = symbol,
                 timeframe = tf,
                 status = if (isResolved) OutcomeStatus.RESOLVED else OutcomeStatus.PENDING,
-                triggeredAtMs = cell("triggeredAtMs")?.toLongOrNull() ?: 0L,
-                expiresAtMs = cell("targetAtMs")?.toLongOrNull() ?: 0L,
-                resolvedAtMs = cell("resolvedAtMs")?.toLongOrNull(),
+                triggeredAtMs = triggeredAtMs,
+                expiresAtMs = longAny("targetAtMs") ?: 0L,
+                resolvedAtMs = longAny("resolvedAtMs"),
                 entryPrice = entryPrice,
                 currentPrice = resolvedPrice ?: entryPrice,
                 exitPrice = resolvedPrice,
                 rawReturnPct = rawRet,
-                directionalReturnPct = dirRet
+                directionalReturnPct = dirRet,
+                mfePct = mfePct,
+                maePct = maePct,
+                mfeAtMs = mfeAtMs,
+                maeAtMs = maeAtMs,
+                minutesToMfe = minutesToMfe,
+                minutesToMae = minutesToMae,
+                missingFields = missing
             )
         }
     }
@@ -252,8 +286,10 @@ object ScannerHarvesterMapper {
                 else -> TrajectoryRole.TRIGGER
             }
             val nums = LinkedHashMap<String, Double>()
+            val missing = ArrayList<String>()
             fun putN(col: String, id: String) {
-                cell(col)?.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { nums[id] = it }
+                val parsed = cell(col)?.toDoubleOrNull()?.takeIf { it.isFinite() }
+                if (parsed != null) nums[id] = parsed else missing.add(id)
             }
             putN("livePrice", "LIVE_PRICE")
             putN("struct", "STRUCT")
@@ -268,6 +304,12 @@ object ScannerHarvesterMapper {
             putN("closedDeltaPct", "CLOSED_DELTA_PCT")
             putN("effortRatio", "EFFORT_RATIO")
             putN("volScale", "VOL_SCALE")
+            putN("rawIntensityYardstick", "RAW_INTENSITY")
+            putN("buySharePct", "BUY_SHARE_PCT")
+            putN("sellSharePct", "SELL_SHARE_PCT")
+            putN("barElapsedRatio", "BAR_ELAPSED_RATIO")
+            putN("effortPace", "EFFORT_PACE")
+            putN("closedEffortRatio", "CLOSED_EFFORT_RATIO")
             putN("change24hPct", "CHANGE_24H_PCT")
 
             val enums = LinkedHashMap<String, String>()
@@ -275,6 +317,9 @@ object ScannerHarvesterMapper {
             cell("oiRegime")?.let { enums["OI_REGIME"] = it }
             cell("flowRegime")?.let { enums["FLOW_REGIME"] = it }
             cell("bearSubStage")?.let { enums["BEAR_SUB_STAGE"] = it }
+            cell("consensusState")?.let { enums["CONSENSUS"] = it }
+            cell("intentState")?.let { enums["INTENT"] = it }
+            cell("tradeabilityTier")?.let { enums["TRADEABILITY_TIER"] = it }
 
             val bools = LinkedHashMap<String, Boolean>()
             fun putB(col: String, id: String) {
@@ -287,6 +332,8 @@ object ScannerHarvesterMapper {
             putB("isCleanBear", "IS_CLEAN_BEAR")
             putB("isAPlusLong", "IS_A_PLUS_LONG")
             putB("isAPlusShort", "IS_A_PLUS_SHORT")
+            putB("isNearEarlyBull", "IS_NEAR_EARLY_BULL")
+            putB("isLeveragedStandoff", "IS_LEVERAGED_STANDOFF")
 
             val pt = TrajectoryPoint(
                 stepOffset = offset,
@@ -296,10 +343,15 @@ object ScannerHarvesterMapper {
                 isClosed = true,
                 price = nums["LIVE_PRICE"],
                 provenance = ObservationProvenance.SCANNER_IPC_LIVE,
-                availability = if (nums.isEmpty()) TelemetryAvailability.NO_DATA else TelemetryAvailability.AVAILABLE,
+                availability = when {
+                    nums.isEmpty() -> TelemetryAvailability.NO_DATA
+                    missing.isNotEmpty() -> TelemetryAvailability.PARTIAL
+                    else -> TelemetryAvailability.AVAILABLE
+                },
                 numericValues = nums,
                 enumValues = enums,
-                booleanValues = bools
+                booleanValues = bools,
+                missingFields = missing
             )
             val meta = mapOf(
                 "symbol" to cell("symbol"),
@@ -346,6 +398,46 @@ object ScannerHarvesterMapper {
                 targetPostPoints = reqPost,
                 points = pts
             )
+        }
+    }
+}
+
+/** Pure filter helpers for Events and Outcomes tabs. */
+data class ResearchFilterState(
+    val symbolQuery: String = "",
+    val timeframe: ChartTimeframe? = null,
+    val direction: RuleDirection? = null
+) {
+    val isActive: Boolean
+        get() = symbolQuery.isNotBlank() || timeframe != null || direction != null
+}
+
+object ResearchListFilters {
+    fun filterEvents(
+        events: List<RecordedObservationEvent>,
+        filter: ResearchFilterState
+    ): List<RecordedObservationEvent> {
+        val q = filter.symbolQuery.trim().uppercase(Locale.US)
+        return events.filter { ev ->
+            val symOk = q.isEmpty() || ev.symbol.uppercase(Locale.US).contains(q) ||
+                ev.ruleName.orEmpty().uppercase(Locale.US).contains(q)
+            val tfOk = filter.timeframe == null || ev.timeframe == filter.timeframe
+            val dirOk = filter.direction == null || ev.direction == filter.direction
+            symOk && tfOk && dirOk
+        }
+    }
+
+    fun filterOutcomes(
+        outcomes: List<TrackedOutcome>,
+        filter: ResearchFilterState
+    ): List<TrackedOutcome> {
+        val q = filter.symbolQuery.trim().uppercase(Locale.US)
+        return outcomes.filter { o ->
+            val symOk = q.isEmpty() || o.symbol.uppercase(Locale.US).contains(q) ||
+                o.ruleName.orEmpty().uppercase(Locale.US).contains(q)
+            val tfOk = filter.timeframe == null || o.timeframe == filter.timeframe
+            val dirOk = filter.direction == null || o.direction == filter.direction
+            symOk && tfOk && dirOk
         }
     }
 }

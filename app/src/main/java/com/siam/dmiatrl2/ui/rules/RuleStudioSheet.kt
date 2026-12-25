@@ -59,9 +59,13 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.harvester.AllowedExportType
 import com.siam.dmiatrl2.core.harvester.OutcomeStatus
+import com.siam.dmiatrl2.core.harvester.ResearchFilterState
+import com.siam.dmiatrl2.core.harvester.ResearchListFilters
 import com.siam.dmiatrl2.core.rules.ConditionOp
+import com.siam.dmiatrl2.core.rules.EvaluationSource
 import com.siam.dmiatrl2.core.rules.FieldValueType
 import com.siam.dmiatrl2.core.rules.RuleDirection
+import com.siam.dmiatrl2.core.rules.RuleEvaluationRunReport
 import com.siam.dmiatrl2.core.rules.RuleLogicOp
 import com.siam.dmiatrl2.core.rules.TelemetryCategory
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
@@ -180,7 +184,7 @@ fun RuleStudioSheet(
             when (state.activeTab) {
                 StudioTab.RULES -> RulesTabContent(state, viewModel)
                 StudioTab.EVENTS -> EventsTabContent(state, viewModel)
-                StudioTab.OUTCOMES -> OutcomesTabContent(state)
+                StudioTab.OUTCOMES -> OutcomesTabContent(state, viewModel)
                 StudioTab.ML_HARVEST -> MlHarvestTabContent(
                     state = state,
                     viewModel = viewModel,
@@ -197,6 +201,17 @@ fun RuleStudioSheet(
             event = ev,
             onCreateRuleFromRow = { pt -> viewModel.seedMethod3FromTrajectoryPoint(ev, pt) },
             onDismiss = { viewModel.dismissTrajectory() }
+        )
+    }
+
+    state.lastEvaluationReport?.let { report ->
+        EvaluationReportDialog(
+            report = report,
+            onSeedMethod3 = { snap ->
+                viewModel.dismissEvaluationReport()
+                viewModel.seedMethod3FromSnapshot(snap)
+            },
+            onDismiss = { viewModel.dismissEvaluationReport() }
         )
     }
 }
@@ -266,7 +281,13 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                                             (r.provenance?.relativeStepLabel?.let { " · from $it" } ?: ""),
                                         color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
                                     )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.LIVE_SNAPSHOTS) }) { Text("Run Live", fontSize = 10.sp, color = BullGreen) }
+                                        TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.PERSISTED_HARVEST) }) { Text("Replay Harvest", fontSize = 10.sp, color = WarnAmber) }
                                         TextButton(onClick = { viewModel.editExistingRule(r, asJson = false) }) { Text("Edit Visual", fontSize = 10.sp, color = AccentCyan) }
                                         TextButton(onClick = { viewModel.editExistingRule(r, asJson = true) }) { Text("Edit JSON", fontSize = 10.sp, color = TextPri) }
                                         IconButton(onClick = { viewModel.deleteRule(r) }) {
@@ -474,7 +495,8 @@ private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudio
 
             val q = query.trim().lowercase(Locale.US)
             draft.groups.forEach { grp ->
-                val catLabel = grp.id.removePrefix("grp-").replace('_', ' ').uppercase(Locale.US)
+                val rawCat = grp.id.removePrefix("grp-").replace('_', ' ').uppercase(Locale.US)
+                val catLabel = if (rawCat.all { it.isDigit() }) "GROUP $rawCat" else rawCat
                 val visible = grp.conditions.filter { c ->
                     if (q.isEmpty()) true else {
                         val lbl = TelemetryFieldCatalog.find(c.fieldId)?.label?.lowercase(Locale.US).orEmpty()
@@ -515,31 +537,44 @@ private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudio
 
 @Composable
 private fun EventsTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+    val filtered = remember(state.events, state.eventsFilter) {
+        ResearchListFilters.filterEvents(state.events, state.eventsFilter)
+    }
     Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedButton(onClick = { viewModel.syncTrajectoriesFromIpc() }) {
                 Text("Pull /trajectories", fontSize = 11.sp, color = AccentCyan)
             }
+            Text("${filtered.size}/${state.events.size}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
         }
-        if (state.events.isEmpty()) {
-            Text("No events or trajectories loaded yet. Tap Refresh IPC or Pull /trajectories.", color = TextSec, fontSize = 12.sp)
+        CompactFilterBar(
+            filter = state.eventsFilter,
+            onUpdate = viewModel::updateEventsFilter
+        )
+        if (filtered.isEmpty()) {
+            Text(
+                if (state.events.isEmpty()) "No events or trajectories loaded yet. Tap Refresh IPC or Pull /trajectories."
+                else "No events match current filter.",
+                color = TextSec, fontSize = 12.sp
+            )
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(state.events, key = { it.eventId }) { ev ->
+                items(filtered, key = { it.eventId }) { ev ->
                     Surface(
                         shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark),
                         modifier = Modifier.fillMaxWidth().clickable { viewModel.openTrajectory(ev) }
                     ) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("${ev.symbol} · ${ev.timeframe.label}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                ev.direction?.let { DirectionBadge(it) }
                                 Text(ev.recordingStatus.label, color = WarnAmber, fontSize = 9.sp, fontWeight = FontWeight.Bold)
                             }
                             Text(
                                 "${ev.ruleName ?: "Observation"} · ${ev.points.size} pts · ${ev.provenance.label}",
                                 color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
                             )
-                            Text("Tap to open selectable t-N..t0..t+N trajectory table", color = AccentCyan, fontSize = 9.sp)
+                            Text("Tap to open wide selectable t-N..t0..t+N trajectory sheet", color = AccentCyan, fontSize = 9.sp)
                         }
                     }
                 }
@@ -549,19 +584,43 @@ private fun EventsTabContent(state: RuleStudioUiState, viewModel: RuleStudioView
 }
 
 @Composable
-private fun OutcomesTabContent(state: RuleStudioUiState) {
+private fun OutcomesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+    val filtered = remember(state.outcomes, state.outcomesFilter) {
+        ResearchListFilters.filterOutcomes(state.outcomes, state.outcomesFilter)
+    }
     Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (state.outcomes.isEmpty()) {
-            Text("No outcomes returned from /outcomes IPC yet.", color = TextSec, fontSize = 12.sp)
+        CompactFilterBar(
+            filter = state.outcomesFilter,
+            onUpdate = viewModel::updateOutcomesFilter
+        )
+        Text("${filtered.size}/${state.outcomes.size} outcome(s)", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+        if (filtered.isEmpty()) {
+            Text(
+                if (state.outcomes.isEmpty()) "No outcomes returned from /outcomes IPC yet."
+                else "No outcomes match current filter.",
+                color = TextSec, fontSize = 12.sp
+            )
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(state.outcomes, key = { it.outcomeId }) { o ->
-                    Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+                items(filtered, key = { it.outcomeId }) { o ->
+                    val linkedTraj = remember(o.outcomeId, state.events) { viewModel.findTrajectoryForOutcome(o) }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = PanelDark,
+                        border = BorderStroke(1.dp, BorderDark),
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            if (linkedTraj != null) viewModel.openTrajectory(linkedTraj)
+                            else viewModel.seedMethod3FromOutcome(o)
+                        }
+                    ) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text("${o.symbol} ${o.timeframe.label}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                                 DirectionBadge(o.direction)
                                 Text(o.status.label, color = if (o.status == OutcomeStatus.RESOLVED) BullGreen else WarnAmber, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            }
+                            if (!o.ruleName.isNullOrBlank()) {
+                                Text(o.ruleName, color = TextSec, fontSize = 10.sp)
                             }
                             val retText = if (o.direction == RuleDirection.NEUTRAL) {
                                 "Raw move: ${o.rawReturnPct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"} (neutral — no win/loss)"
@@ -569,6 +628,135 @@ private fun OutcomesTabContent(state: RuleStudioUiState) {
                                 "Dir return: ${o.directionalReturnPct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"} (raw ${o.rawReturnPct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"})"
                             }
                             Text("Entry ${o.entryPrice} → ${o.exitPrice ?: o.currentPrice} · $retText", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                            val mfeStr = o.mfePct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"
+                            val maeStr = o.maePct?.let { String.format(Locale.US, "%+.2f%%", it) } ?: "—"
+                            val tMfeStr = o.minutesToMfe?.let { String.format(Locale.US, "%.0fm", it) } ?: "—"
+                            val tMaeStr = o.minutesToMae?.let { String.format(Locale.US, "%.0fm", it) } ?: "—"
+                            Text("MFE $mfeStr ($tMfeStr) · MAE $maeStr ($tMaeStr)", color = AccentCyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                            if (o.missingFields.isNotEmpty()) {
+                                Text("Missing: ${o.missingFields.joinToString(", ")}", color = WarnAmber, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                            }
+                            Text(
+                                if (linkedTraj != null) "Tap to open trajectory (${linkedTraj.points.size} pts)" else "Tap to seed Method 3 from matching snapshot",
+                                color = if (linkedTraj != null) BullGreen else TextSec, fontSize = 9.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactFilterBar(
+    filter: ResearchFilterState,
+    onUpdate: ((ResearchFilterState) -> ResearchFilterState) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        OutlinedTextField(
+            value = filter.symbolQuery,
+            onValueChange = { q -> onUpdate { it.copy(symbolQuery = q) } },
+            label = { Text("Filter symbol or rule", fontSize = 10.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RuleDirection.entries.forEach { d ->
+                val sel = filter.direction == d
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = if (sel) AccentCyan.copy(alpha = 0.2f) else BgDark,
+                    border = BorderStroke(1.dp, if (sel) AccentCyan else BorderDark),
+                    modifier = Modifier.clickable { onUpdate { it.copy(direction = if (sel) null else d) } }
+                ) {
+                    Text(d.label, color = if (sel) AccentCyan else TextSec, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+                }
+            }
+            ChartTimeframe.entries.forEach { tf ->
+                val sel = filter.timeframe == tf
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = if (sel) BullGreen.copy(alpha = 0.2f) else BgDark,
+                    border = BorderStroke(1.dp, if (sel) BullGreen else BorderDark),
+                    modifier = Modifier.clickable { onUpdate { it.copy(timeframe = if (sel) null else tf) } }
+                ) {
+                    Text(tf.label, color = if (sel) BullGreen else TextSec, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+                }
+            }
+            if (filter.isActive) {
+                TextButton(onClick = { onUpdate { ResearchFilterState() } }) {
+                    Text("Clear", fontSize = 9.sp, color = BearRed)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EvaluationReportDialog(
+    report: RuleEvaluationRunReport,
+    onSeedMethod3: (com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot) -> Unit,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDark)
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .windowInsetsPadding(WindowInsets.navigationBars)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().background(PanelDark).padding(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Evaluation Report: ${report.ruleName}", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text("rev.${report.ruleRevision} · ${report.source.label} · ${report.ruleDirection.label}", color = AccentCyan, fontSize = 10.sp)
+                }
+                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close report", tint = TextSec) }
+            }
+            HorizontalDivider(color = BorderDark)
+            Column(modifier = Modifier.weight(1f).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Rows scanned: ${report.totalRowsScanned} · Matches: ${report.matches.size}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text("Cooldown suppressed: ${report.suppressedByCooldown} · Missing-field skips: ${report.skippedDueToMissingFields}", color = WarnAmber, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        if (report.matchesBySymbol.isNotEmpty()) {
+                            Text("By symbol: ${report.matchesBySymbol.entries.joinToString { "${it.key}=${it.value}" }}", color = BullGreen, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        }
+                        if (report.matchesByTimeframe.isNotEmpty()) {
+                            Text("By TF: ${report.matchesByTimeframe.entries.joinToString { "${it.key}=${it.value}" }}", color = AccentCyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        }
+                        if (report.missingFieldCounts.isNotEmpty()) {
+                            Text("Missing fields: ${report.missingFieldCounts.entries.take(8).joinToString { "${it.key}(${it.value})" }}", color = BearRed, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
+                if (report.matches.isEmpty()) {
+                    Text("No matching observations found in ${report.source.label}.", color = TextSec, fontSize = 12.sp)
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(report.matches, key = { it.snapshot.observationId }) { m ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("${m.snapshot.symbol} · ${m.snapshot.timeframe}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                        Text("${m.matchedConditions}/${m.evaluatedConditions} conds · ${m.snapshot.provenance.label}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                    }
+                                    OutlinedButton(onClick = { onSeedMethod3(m.snapshot) }) {
+                                        Text("From Match", fontSize = 10.sp, color = AccentCyan)
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -84,7 +84,9 @@ data class ChartUiState(
     val snapshotCheckNote: String? = null,
     val lastCapturedSnapshot: TelemetrySnapshot? = null,
     val capturedCount: Int = 0,
-    val showTelemetryDialog: Boolean = false
+    val savedObservations: List<ChartObservationRecord> = emptyList(),
+    val showTelemetryDialog: Boolean = false,
+    val showSavedCapturesDialog: Boolean = false
 )
 
 class ChartViewModel(application: Application) : AndroidViewModel(application) {
@@ -106,8 +108,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshIpcHealth()
         viewModelScope.launch {
-            val count = store.countChartObservations()
-            _uiState.update { it.copy(capturedCount = count) }
+            val saved = store.loadChartObservations()
+            _uiState.update { it.copy(capturedCount = saved.size, savedObservations = saved) }
         }
         loadSymbols()
         loadMarket(MarketSymbol.DEFAULT_SYMBOL, ChartTimeframe.M15)
@@ -334,6 +336,68 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(showTelemetryDialog = false) }
     }
 
+    fun openSavedCaptures() {
+        viewModelScope.launch {
+            val saved = store.loadChartObservations()
+            _uiState.update {
+                it.copy(
+                    capturedCount = saved.size,
+                    savedObservations = saved,
+                    showSavedCapturesDialog = true
+                )
+            }
+        }
+    }
+
+    fun dismissSavedCaptures() {
+        _uiState.update { it.copy(showSavedCapturesDialog = false) }
+    }
+
+    fun deleteSavedObservation(observationId: String) {
+        viewModelScope.launch {
+            store.deleteChartObservation(observationId)
+            val saved = store.loadChartObservations()
+            _uiState.update {
+                it.copy(
+                    capturedCount = saved.size,
+                    savedObservations = saved,
+                    statusNotice = "Deleted capture."
+                )
+            }
+        }
+    }
+
+    fun reopenSavedObservation(record: ChartObservationRecord) {
+        val candle = OhlcvCandle(
+            openTimeMs = record.barOpenTimeMs,
+            closeTimeMs = record.barCloseTimeMs,
+            open = record.open,
+            high = record.high,
+            low = record.low,
+            close = record.close,
+            volume = record.volume,
+            isClosed = record.isClosed
+        )
+        val sel = CandleWindowMerger.buildCandleSelection(record.symbol, record.timeframe, candle)
+        val sameMarket = _uiState.value.symbol == record.symbol && _uiState.value.timeframe == record.timeframe
+        val meta = _uiState.value.symbols.firstOrNull { it.symbol == record.symbol }
+            ?: MarketSymbol(record.symbol, record.symbol.removeSuffix("USDT"))
+        _uiState.update {
+            it.copy(
+                symbol = record.symbol,
+                activeMeta = meta,
+                timeframe = record.timeframe,
+                selection = sel,
+                toolMode = ChartToolMode.CANDLE,
+                showSavedCapturesDialog = false,
+                statusNotice = "Reopened ${record.symbol} ${record.timeframe.label} (${record.provenance.label})."
+            )
+        }
+        if (!sameMarket) {
+            loadMarket(record.symbol, record.timeframe)
+        }
+    }
+
     /**
      * Chart-driven **Capture Now**.
      * Queries live `/snapshot?symbol=<sym>&timeframe=<tf>` with strict timeframe equality:
@@ -399,16 +463,17 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 selectionType = if (sel != null) "CANDLE" else "LATEST_BAR"
             )
             store.insertChartObservation(record)
-            val total = store.countChartObservations()
+            val saved = store.loadChartObservations()
             val capturedSnapshot = liveRow?.toTelemetrySnapshot(
                 headerFingerprint = state.ipcHealthDto?.mlHarvestHeaderFingerprint
             )
             _uiState.update {
                 it.copy(
-                    capturedCount = total,
+                    capturedCount = saved.size,
+                    savedObservations = saved,
                     matchedSnapshotRow = liveRow,
                     lastCapturedSnapshot = capturedSnapshot,
-                    statusNotice = "Saved ${state.symbol} ${state.timeframe.label} as ${provenance.name} (#$total)."
+                    statusNotice = "Saved ${state.symbol} ${state.timeframe.label} as ${provenance.name} (#${saved.size})."
                 )
             }
         }

@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.harvester.AllowedExportType
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
+import com.siam.dmiatrl2.core.harvester.ResearchFilterState
 import com.siam.dmiatrl2.core.harvester.RestrictedExporter
 import com.siam.dmiatrl2.core.harvester.ScannerHarvesterMapper
 import com.siam.dmiatrl2.core.harvester.SqliteResearchStore
@@ -14,11 +15,14 @@ import com.siam.dmiatrl2.core.harvester.TrackedOutcome
 import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
 import com.siam.dmiatrl2.core.rules.AuthoringPath
 import com.siam.dmiatrl2.core.rules.ConditionOp
+import com.siam.dmiatrl2.core.rules.EvaluationSource
 import com.siam.dmiatrl2.core.rules.FieldValueType
 import com.siam.dmiatrl2.core.rules.ResearchRule
 import com.siam.dmiatrl2.core.rules.RuleCondition
 import com.siam.dmiatrl2.core.rules.RuleConditionGroup
 import com.siam.dmiatrl2.core.rules.RuleDirection
+import com.siam.dmiatrl2.core.rules.RuleEvaluationRunReport
+import com.siam.dmiatrl2.core.rules.RuleEvaluationRunner
 import com.siam.dmiatrl2.core.rules.RuleJsonCodec
 import com.siam.dmiatrl2.core.rules.RuleLogicOp
 import com.siam.dmiatrl2.core.rules.RuleValidator
@@ -76,6 +80,9 @@ data class RuleStudioUiState(
     val validationErrors: List<String> = emptyList(),
     val rawConditionErrors: Map<String, String> = emptyMap(),
     val selectedTrajectoryEvent: RecordedObservationEvent? = null,
+    val lastEvaluationReport: RuleEvaluationRunReport? = null,
+    val eventsFilter: ResearchFilterState = ResearchFilterState(),
+    val outcomesFilter: ResearchFilterState = ResearchFilterState(),
     val isBusy: Boolean = false,
     val notice: String? = null,
     val allowedExportTypes: List<AllowedExportType> = RestrictedExporter.allowedTypes
@@ -430,6 +437,71 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun dismissTrajectory() {
         _uiState.update { it.copy(selectedTrajectoryEvent = null) }
+    }
+
+    fun updateEventsFilter(transform: (ResearchFilterState) -> ResearchFilterState) {
+        _uiState.update { it.copy(eventsFilter = transform(it.eventsFilter)) }
+    }
+
+    fun updateOutcomesFilter(transform: (ResearchFilterState) -> ResearchFilterState) {
+        _uiState.update { it.copy(outcomesFilter = transform(it.outcomesFilter)) }
+    }
+
+    fun runEvaluation(rule: ResearchRule, source: EvaluationSource) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val state = _uiState.value
+            val snaps = when (source) {
+                EvaluationSource.LIVE_SNAPSHOTS -> state.liveSnapshots
+                EvaluationSource.PERSISTED_HARVEST -> state.importedSnapshots.ifEmpty { researchStore.loadSnapshots(1_000) }
+            }
+            val report = withContext(Dispatchers.Default) {
+                RuleEvaluationRunner.evaluateSnapshots(rule, snaps, source)
+            }
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    lastEvaluationReport = report,
+                    notice = "Evaluated '${rule.name}' on ${report.totalRowsScanned} row(s): ${report.matches.size} match(es), ${report.suppressedByCooldown} cooldown, ${report.skippedDueToMissingFields} missing."
+                )
+            }
+        }
+    }
+
+    fun dismissEvaluationReport() {
+        _uiState.update { it.copy(lastEvaluationReport = null) }
+    }
+
+    fun findTrajectoryForOutcome(outcome: TrackedOutcome): RecordedObservationEvent? {
+        val events = _uiState.value.events
+        return events.firstOrNull { it.eventId == outcome.eventId }
+            ?: events.firstOrNull { it.eventId == "traj-${outcome.outcomeId}" }
+            ?: events.firstOrNull {
+                it.symbol.equals(outcome.symbol, ignoreCase = true) &&
+                    it.timeframe == outcome.timeframe &&
+                    outcome.triggeredAtMs > 0L &&
+                    kotlin.math.abs(it.triggerTimestampMs - outcome.triggeredAtMs) <= 2_000L
+            }
+    }
+
+    fun seedMethod3FromOutcome(outcome: TrackedOutcome) {
+        val traj = findTrajectoryForOutcome(outcome)
+        val triggerPt = traj?.points?.firstOrNull { it.stepOffset == 0 } ?: traj?.points?.firstOrNull()
+        if (traj != null && triggerPt != null) {
+            seedMethod3FromTrajectoryPoint(traj, triggerPt)
+        } else {
+            // Fall back to matching live or imported snapshot by symbol/timeframe
+            val state = _uiState.value
+            val snap = (state.liveSnapshots + state.importedSnapshots).firstOrNull {
+                it.symbol.equals(outcome.symbol, ignoreCase = true) &&
+                    it.timeframe.equals(outcome.timeframe.apiValue, ignoreCase = true)
+            }
+            if (snap != null) {
+                seedMethod3FromSnapshot(snap)
+            } else {
+                _uiState.update { it.copy(notice = "No trajectory or snapshot available for ${outcome.symbol} ${outcome.timeframe.label} — pull /trajectories first.") }
+            }
+        }
     }
 
     fun refreshIpcOverview() {
