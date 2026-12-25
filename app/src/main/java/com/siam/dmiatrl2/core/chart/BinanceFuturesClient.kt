@@ -1,5 +1,7 @@
 package com.siam.dmiatrl2.core.chart
 
+import com.siam.dmiatrl2.core.engine.EnginePremiumIndex
+import com.siam.dmiatrl2.core.engine.EngineRatioPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -64,6 +66,25 @@ object BinanceParsers {
         val time: Long = 0L
     )
 
+    @Serializable
+    private data class PremiumIndexDto(
+        val symbol: String = "",
+        val markPrice: String = "0",
+        val indexPrice: String = "0",
+        val lastFundingRate: String = "0",
+        val nextFundingTime: Long = 0L,
+        val time: Long = 0L
+    )
+
+    @Serializable
+    private data class LongShortRatioDto(
+        val symbol: String = "",
+        val longShortRatio: String = "1",
+        val longAccount: String = "0.5",
+        val shortAccount: String = "0.5",
+        val timestamp: Long = 0L
+    )
+
     fun parseRestKlines(
         body: String,
         referenceNowMs: Long = System.currentTimeMillis()
@@ -81,6 +102,11 @@ object BinanceParsers {
             val close = arr[4].jsonPrimitive.content.toDoubleOrNull() ?: continue
             val volume = arr[5].jsonPrimitive.content.toDoubleOrNull() ?: continue
             val closeTime = arr[6].jsonPrimitive.content.toLongOrNull() ?: continue
+            val takerBuyBase = if (arr.size > 9) {
+                arr[9].jsonPrimitive.content.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }
+            } else {
+                null
+            }
             val isClosed = closeTime <= (referenceNowMs - CandleWindowMerger.CLOSE_SAFETY_BUFFER_MS)
             val candle = OhlcvCandle(
                 openTimeMs = openTime,
@@ -90,7 +116,8 @@ object BinanceParsers {
                 low = low,
                 close = close,
                 volume = volume,
-                isClosed = isClosed
+                isClosed = isClosed,
+                takerBuyBaseVolume = takerBuyBase
             )
             if (candle.isValid()) out.add(candle)
         }
@@ -155,6 +182,39 @@ object BinanceParsers {
             openInterestContracts = oi,
             isLiveSnapshot = true
         ).takeIf { it.isValid() }
+    }
+
+    fun parsePremiumIndex(body: String, fallbackSymbol: String): EnginePremiumIndex? {
+        val dto = runCatching { json.decodeFromString<PremiumIndexDto>(body) }.getOrNull()
+            ?: return null
+        val mark = dto.markPrice.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: return null
+        val index = dto.indexPrice.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 } ?: return null
+        val funding = dto.lastFundingRate.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+        return EnginePremiumIndex(
+            symbol = dto.symbol.ifEmpty { fallbackSymbol }.uppercase(),
+            markPrice = mark,
+            indexPrice = index,
+            lastFundingRate = funding,
+            nextFundingTimeMs = dto.nextFundingTime,
+            timestampMs = dto.time
+        )
+    }
+
+    fun parseRatioPoints(body: String): List<EngineRatioPoint> {
+        val dtos = runCatching { json.decodeFromString<List<LongShortRatioDto>>(body) }.getOrNull()
+            ?: return emptyList()
+        return dtos.mapNotNull { dto ->
+            val longAcc = dto.longAccount.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return@mapNotNull null
+            val shortAcc = dto.shortAccount.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return@mapNotNull null
+            val ratio = dto.longShortRatio.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+                ?: if (shortAcc > 0.0) longAcc / shortAcc else 1.0
+            EngineRatioPoint(
+                timestampMs = dto.timestamp,
+                longAccount = longAcc,
+                shortAccount = shortAcc,
+                longShortRatio = ratio
+            )
+        }.sortedBy { it.timestampMs }
     }
 
     private fun fallbackTickSize(precision: Int): Double {
@@ -240,7 +300,9 @@ object BinanceOiPaginator {
  */
 class BinanceFuturesClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
+    val rateLimiter: BinanceRateLimiter = BinanceRateLimiter(),
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(rateLimiter.interceptor)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .callTimeout(20, TimeUnit.SECONDS)
@@ -297,6 +359,43 @@ class BinanceFuturesClient(
         val period = OiSample.clampedBinancePeriod(timeframe)
         val body = executeGet("$baseUrl/fapi/v1/openInterest?symbol=$safeSym")
         return BinanceParsers.parseLiveOpenInterest(body, safeSym, period)
+    }
+
+    /** `/fapi/v1/premiumIndex` — mark/index basis & latest funding rate. */
+    suspend fun fetchPremiumIndex(symbol: String): EnginePremiumIndex? {
+        val safeSym = symbol.trim().uppercase()
+        val body = executeGet("$baseUrl/fapi/v1/premiumIndex?symbol=$safeSym")
+        return BinanceParsers.parsePremiumIndex(body, safeSym)
+    }
+
+    /** `/futures/data/topLongShortPositionRatio` using clamped period (`1m -> 5m`). */
+    suspend fun fetchTopTraderPositionRatio(
+        symbol: String,
+        timeframe: ChartTimeframe,
+        limit: Int = 30
+    ): List<EngineRatioPoint> {
+        val safeSym = symbol.trim().uppercase()
+        val period = OiSample.clampedBinancePeriod(timeframe)
+        val safeLimit = limit.coerceIn(1, 500)
+        val body = executeGet(
+            "$baseUrl/futures/data/topLongShortPositionRatio?symbol=$safeSym&period=$period&limit=$safeLimit"
+        )
+        return BinanceParsers.parseRatioPoints(body)
+    }
+
+    /** `/futures/data/globalLongShortAccountRatio` using clamped period (`1m -> 5m`). */
+    suspend fun fetchGlobalLongShortRatio(
+        symbol: String,
+        timeframe: ChartTimeframe,
+        limit: Int = 30
+    ): List<EngineRatioPoint> {
+        val safeSym = symbol.trim().uppercase()
+        val period = OiSample.clampedBinancePeriod(timeframe)
+        val safeLimit = limit.coerceIn(1, 500)
+        val body = executeGet(
+            "$baseUrl/futures/data/globalLongShortAccountRatio?symbol=$safeSym&period=$period&limit=$safeLimit"
+        )
+        return BinanceParsers.parseRatioPoints(body)
     }
 
     private suspend fun executeGet(url: String): String = withContext(Dispatchers.IO) {

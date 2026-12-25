@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CandlestickChart
@@ -380,7 +381,10 @@ fun ChartScreen(
             onDismissRequest = { viewModel.dismissTelemetryInspector() },
             title = { Text("Telemetry & IPC Status", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text("PerpRadarScanner IPC: ${state.ipcHealth.state.label}", color = AccentCyan, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     if (state.ipcHealth.detail.isNotBlank()) {
                         Text(state.ipcHealth.detail, color = TextSec, fontSize = 11.sp)
@@ -400,6 +404,32 @@ fun ChartScreen(
                             fontSize = 10.sp
                         )
                     }
+                    HorizontalDivider(color = BorderDark)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Local Engine vs. IPC", color = BullGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = "DMIATRL2_LOCAL_ENGINE",
+                            color = TextSec,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    if (state.isComputingLocal) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = BullGreen)
+                    }
+                    state.localEngineNote?.let { note ->
+                        Text(note, color = TextSec, fontSize = 10.sp)
+                    }
+                    val localSnap = state.localSnapshot
+                    val ipcSnap = state.ipcCompareSnapshot
+                    if (localSnap != null) {
+                        LocalVsIpcCompareTable(local = localSnap, ipc = ipcSnap)
+                    }
+                    HorizontalDivider(color = BorderDark)
                     Text("OI Status (TSI): ${state.oiCoverage.status.label}", color = WarnAmber, fontSize = 11.sp)
                     state.oiCoverage.message?.let { Text(it, color = TextSec, fontSize = 10.sp) }
                     Text("Local chart captures saved: ${state.capturedCount}", color = TextPri, fontSize = 11.sp)
@@ -407,6 +437,9 @@ fun ChartScreen(
             },
             confirmButton = {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { viewModel.computeLocalTelemetryForChart() }) {
+                        Text("Re-run Local", color = TextPri)
+                    }
                     TextButton(onClick = {
                         viewModel.dismissTelemetryInspector()
                         viewModel.openSavedCaptures()
@@ -530,3 +563,99 @@ private fun SymbolPickerDialog(
         }
     )
 }
+
+@Composable
+private fun LocalVsIpcCompareTable(
+    local: com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot,
+    ipc: com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot?
+) {
+    fun fmtNum(v: Double?, dec: Int = 2): String = when {
+        v == null || !v.isFinite() -> "—"
+        dec == 0 -> "%.0f".format(Locale.US, v)
+        else -> "%.${dec}f".format(Locale.US, v)
+    }
+
+    val numericRows = listOf(
+        Triple("STRUCT", "STRUCT", 0),
+        Triple("TACT", "TACT", 0),
+        Triple("INV", "INV", 0),
+        Triple("CROWD", "CROWD", 0),
+        Triple("TRADE", "TRADE", 0),
+        Triple("SMPE", "SMPE_RATIO", 2),
+        Triple("OI Δ%", "OI_DELTA_PCT", 2),
+        Triple("Delta%", "DELTA_PCT", 2),
+        Triple("Effort", "EFFORT_RATIO", 2),
+        Triple("VALT", "VOL_SCALE", 2),
+        Triple("Basis%", "MARK_INDEX_BASIS", 3),
+        Triple("Fund%", "FUNDING_RATE", 4)
+    )
+    val enumRows = listOf(
+        "Stage" to "CONFIRMED_STAGE",
+        "OI Reg" to "OI_REGIME",
+        "Flow" to "FLOW_REGIME",
+        "Intent" to "INTENT",
+        "Tier" to "TRADEABILITY_TIER"
+    )
+
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = BgDark,
+        border = BorderStroke(1.dp, BorderDark),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Text("Metric", color = TextSec, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1.1f))
+                Text("Local", color = BullGreen, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1.2f))
+                Text(if (ipc != null) "IPC" else "IPC (—)", color = AccentCyan, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1.2f))
+            }
+            HorizontalDivider(color = BorderDark)
+            for ((label, key, dec) in numericRows) {
+                val lv = local.numericValues[key]
+                val iv = ipc?.numericValues?.get(key)
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Text(label, color = TextSec, fontSize = 9.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1.1f))
+                    Text(fmtNum(lv, dec), color = TextPri, fontSize = 9.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1.2f))
+                    Text(
+                        fmtNum(iv, dec),
+                        color = if (iv != null && lv != null && kotlin.math.abs(iv - lv) <= 0.01) BullGreen else if (iv != null) WarnAmber else TextSec,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.weight(1.2f)
+                    )
+                }
+            }
+            HorizontalDivider(color = BorderDark)
+            for ((label, key) in enumRows) {
+                val lv = local.enumValues[key] ?: "—"
+                val iv = ipc?.enumValues?.get(key) ?: "—"
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Text(label, color = TextSec, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(0.9f))
+                    Text(lv, color = TextPri, fontSize = 8.5.sp, maxLines = 1, modifier = Modifier.weight(1.3f))
+                    Text(
+                        iv,
+                        color = if (ipc != null && iv == lv) BullGreen else if (ipc != null) WarnAmber else TextSec,
+                        fontSize = 8.5.sp,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1.3f)
+                    )
+                }
+            }
+            if (local.missingFields.isNotEmpty()) {
+                HorizontalDivider(color = BorderDark)
+                Text(
+                    "Local missing (${local.missingFields.size}): ${local.missingFields.take(6).joinToString(", ")}${if (local.missingFields.size > 6) "…" else ""}",
+                    color = WarnAmber,
+                    fontSize = 8.5.sp
+                )
+            }
+            Text(
+                "Schema: ${local.schemaVersion} · ${local.methodologyTag}",
+                color = TextSec,
+                fontSize = 8.sp,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+    }
+}
+

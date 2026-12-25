@@ -29,7 +29,9 @@ data class OhlcvCandle(
     val low: Double,
     val close: Double,
     val volume: Double,
-    val isClosed: Boolean
+    val isClosed: Boolean,
+    /** Raw taker buy base asset volume from Binance `/fapi/v1/klines` index 9 (null if absent). */
+    val takerBuyBaseVolume: Double? = null
 ) {
     fun isValid(): Boolean =
         openTimeMs > 0L &&

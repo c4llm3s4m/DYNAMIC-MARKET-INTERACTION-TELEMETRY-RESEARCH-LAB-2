@@ -15,7 +15,10 @@ enum class ObservationProvenance(val label: String) {
     SCANNER_IMPORTED_ARCHIVE("Scanner Archive"),
 
     /** Chart OHLCV / pure indicator observation recorded without Scanner telemetry. */
-    DMIATRL2_CHART_ONLY("Chart Only")
+    DMIATRL2_CHART_ONLY("Chart Only"),
+
+    /** Telemetry computed locally by DMIATRL2's ported pure-Kotlin V5 engine pipeline. */
+    DMIATRL2_LOCAL_ENGINE("Local Engine")
 }
 
 /**

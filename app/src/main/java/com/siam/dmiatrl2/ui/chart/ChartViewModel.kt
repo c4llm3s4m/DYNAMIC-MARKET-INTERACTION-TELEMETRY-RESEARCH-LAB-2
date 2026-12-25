@@ -27,7 +27,14 @@ import com.siam.dmiatrl2.core.chart.indicators.RawIntensitySettings
 import com.siam.dmiatrl2.core.chart.indicators.TsiIndicator
 import com.siam.dmiatrl2.core.chart.indicators.TsiSeriesResult
 import com.siam.dmiatrl2.core.chart.indicators.TsiSettings
+import com.siam.dmiatrl2.core.engine.LocalEvaluationInput
+import com.siam.dmiatrl2.core.engine.LocalTelemetryEvaluator
+import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
+import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
+import com.siam.dmiatrl2.core.engine.ValtMoveMode
 import com.siam.dmiatrl2.core.telemetry.AndroidScannerTelemetryClient
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import com.siam.dmiatrl2.core.telemetry.IpcReadResult
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.ProviderHealthState
@@ -81,7 +88,11 @@ data class ChartUiState(
     ),
     val ipcHealthDto: TelemetryHealthDto? = null,
     val matchedSnapshotRow: TelemetrySnapshotRowDto? = null,
+    val ipcCompareSnapshot: TelemetrySnapshot? = null,
     val snapshotCheckNote: String? = null,
+    val localSnapshot: TelemetrySnapshot? = null,
+    val isComputingLocal: Boolean = false,
+    val localEngineNote: String? = null,
     val lastCapturedSnapshot: TelemetrySnapshot? = null,
     val capturedCount: Int = 0,
     val savedObservations: List<ChartObservationRecord> = emptyList(),
@@ -94,12 +105,15 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     private val api = BinanceFuturesClient()
     private val store = SqliteChartStore(application)
     private val ipcClient = AndroidScannerTelemetryClient(application)
+    private val historyBuffer = TelemetryHistoryBuffer()
+    private val hysteresisTracker = StageHysteresisTracker()
 
     private val memoryCandles = LinkedHashMap<String, List<OhlcvCandle>>()
     private var loadJob: Job? = null
     private var olderJob: Job? = null
     private var oiJob: Job? = null
     private var indicatorJob: Job? = null
+    private var localEngineJob: Job? = null
     private var olderExhaustedForKey = HashSet<String>()
 
     private val _uiState = MutableStateFlow(ChartUiState())
@@ -127,7 +141,11 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 selection = null,
                 crosshairIndex = null,
                 pendingRangeStart = null,
-                statusNotice = null
+                statusNotice = null,
+                localSnapshot = null,
+                localEngineNote = null,
+                ipcCompareSnapshot = null,
+                matchedSnapshotRow = null
             )
         }
         loadMarket(clean, _uiState.value.timeframe)
@@ -141,7 +159,11 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 selection = null,
                 crosshairIndex = null,
                 pendingRangeStart = null,
-                statusNotice = null
+                statusNotice = null,
+                localSnapshot = null,
+                localEngineNote = null,
+                ipcCompareSnapshot = null,
+                matchedSnapshotRow = null
             )
         }
         loadMarket(_uiState.value.symbol, timeframe)
@@ -183,6 +205,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 is IpcReadResult.Unavailable -> _uiState.update {
                     it.copy(
                         matchedSnapshotRow = null,
+                        ipcCompareSnapshot = null,
                         snapshotCheckNote = "Snapshot unavailable (${res.health.state.label}): ${res.health.detail}"
                     )
                 }
@@ -196,6 +219,9 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                             isCandleClosed = candle.isClosed
                         )
                     }
+                    val compareSnap = (row ?: res.data.rows.firstOrNull())?.toTelemetrySnapshot(
+                        headerFingerprint = _uiState.value.ipcHealthDto?.mlHarvestHeaderFingerprint
+                    )
                     val note = when {
                         row != null -> "Matched fresh SCANNER_IPC_LIVE snapshot for exact ${state.symbol} ${state.timeframe.label} bar."
                         res.data.rows.isEmpty() -> "No /snapshot row for ${state.symbol} ${state.timeframe.label} (strict TF match — never clamped)."
@@ -203,7 +229,11 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                         else -> "Selected bar is older than Scanner's live /snapshot — never substituted with current telemetry."
                     }
                     _uiState.update {
-                        it.copy(matchedSnapshotRow = row, snapshotCheckNote = note)
+                        it.copy(
+                            matchedSnapshotRow = row,
+                            ipcCompareSnapshot = compareSnap,
+                            snapshotCheckNote = note
+                        )
                     }
                 }
             }
@@ -329,8 +359,93 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     fun openTelemetryInspector() {
         refreshIpcHealth()
         inspectSelectedCandleSnapshot()
+        computeLocalTelemetryForChart()
         _uiState.update { it.copy(showTelemetryDialog = true) }
     }
+
+    /**
+     * Runs DMIATRL2's ported pure-Kotlin V5 engine pipeline (`DMIATRL2_LOCAL_ENGINE`)
+     * on the active symbol/timeframe for side-by-side comparison against PerpRadarScanner `/snapshot`.
+     */
+    fun computeLocalTelemetryForChart() {
+        val state = _uiState.value
+        val candles = state.window.allAscending()
+        if (candles.isEmpty()) {
+            _uiState.update {
+                it.copy(localSnapshot = null, isComputingLocal = false, localEngineNote = "No chart candles loaded yet.")
+            }
+            return
+        }
+        val symbol = state.symbol
+        val timeframe = state.timeframe
+        localEngineJob?.cancel()
+        _uiState.update { it.copy(isComputingLocal = true, localEngineNote = "Running local V5 pipeline…") }
+
+        localEngineJob = viewModelScope.launch {
+            try {
+                val (premium, topTrader, globalLs, oiSamples) = coroutineScope {
+                    val premDef = async(Dispatchers.IO) { runCatching { api.fetchPremiumIndex(symbol) }.getOrNull() }
+                    val topDef = async(Dispatchers.IO) { runCatching { api.fetchTopTraderPositionRatio(symbol, timeframe, limit = 30) }.getOrDefault(emptyList()) }
+                    val glsDef = async(Dispatchers.IO) { runCatching { api.fetchGlobalLongShortRatio(symbol, timeframe, limit = 30) }.getOrDefault(emptyList()) }
+                    val oiDef = async(Dispatchers.IO) {
+                        val existing = state.oiCoverage.samples
+                        if (existing.isNotEmpty() && state.oiCoverage.symbol == symbol && state.oiCoverage.timeframe == timeframe) {
+                            existing
+                        } else {
+                            runCatching { api.fetchOpenInterestHist(symbol, timeframe, limit = 60) }.getOrDefault(emptyList())
+                        }
+                    }
+                    Quad(premDef.await(), topDef.await(), glsDef.await(), oiDef.await())
+                }
+                val (engineKlines, hasTaker) = LocalTelemetryEvaluator.toEngineKlines(candles)
+                val livePrice = candles.last().close
+                val nowMs = System.currentTimeMillis()
+                val input = LocalEvaluationInput(
+                    symbol = symbol,
+                    timeframe = timeframe.apiValue,
+                    livePrice = livePrice,
+                    klines = engineKlines,
+                    openInterestHist = LocalTelemetryEvaluator.toEngineOiPoints(oiSamples),
+                    topTraderPosition = topTrader,
+                    globalLongShort = globalLs,
+                    premiumIndex = premium,
+                    liveOpenInterest = state.oiCoverage.liveSample?.openInterestContracts ?: oiSamples.lastOrNull()?.openInterestContracts,
+                    moveMode = ValtMoveMode.FULL_CANDLE,
+                    nowMs = nowMs
+                )
+                val (result, snap) = withContext(Dispatchers.Default) {
+                    val r = LocalTelemetryEvaluator.evaluate(input, historyBuffer, hysteresisTracker)
+                    r to LocalTelemetryEvaluator.toTelemetrySnapshot(r, input, hasTakerBuyVolume = hasTaker)
+                }
+                if (_uiState.value.symbol == symbol && _uiState.value.timeframe == timeframe) {
+                    _uiState.update {
+                        it.copy(
+                            localSnapshot = snap,
+                            isComputingLocal = false,
+                            localEngineNote = buildString {
+                                append("Local V5 (FULL_CANDLE) · ${result.confirmedStage}")
+                                if (!hasTaker) append(" · taker vol absent (cached bars)")
+                                if (topTrader.isEmpty()) append(" · SMPE unavailable")
+                                if (oiSamples.isEmpty()) append(" · OI hist unavailable")
+                                if (premium == null) append(" · premiumIndex unavailable")
+                            }
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                if (_uiState.value.symbol == symbol && _uiState.value.timeframe == timeframe) {
+                    _uiState.update {
+                        it.copy(
+                            isComputingLocal = false,
+                            localEngineNote = "Local engine error: ${e.message}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     fun dismissTelemetryInspector() {
         _uiState.update { it.copy(showTelemetryDialog = false) }
@@ -741,6 +856,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         olderJob?.cancel()
         oiJob?.cancel()
         indicatorJob?.cancel()
+        localEngineJob?.cancel()
         store.close()
         super.onCleared()
     }
