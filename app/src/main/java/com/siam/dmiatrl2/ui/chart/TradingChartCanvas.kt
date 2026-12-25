@@ -298,9 +298,12 @@ fun TradingChartCanvas(
                 }
             }
 
-            // RAVV V1.2 clouds & lines (gap-safe: breaks on nulls and gap flags)
-            if (showRavv && ravvSeries != null && ravvSeries.bars.size == candles.size) {
-                drawRavvOverlay(ravvSeries.bars, firstVisibleIdx, lastVisibleIdx, ::xForIndex, ::yForPrice, textMeasurer, labelStyle)
+            // RAVV V1.2 clouds & lines (clamped cleanly so existing bars never vanish during a 1-bar recompute)
+            if (showRavv && ravvSeries != null && ravvSeries.bars.isNotEmpty()) {
+                val safeLast = minOf(lastVisibleIdx, ravvSeries.bars.lastIndex)
+                if (safeLast >= firstVisibleIdx) {
+                    drawRavvOverlay(ravvSeries.bars, firstVisibleIdx, safeLast, ::xForIndex, ::yForPrice, textMeasurer, labelStyle)
+                }
             }
 
             // Candlesticks
@@ -324,17 +327,6 @@ fun TradingChartCanvas(
                 val yTop = min(yForPrice(c.open), yForPrice(c.close))
                 val yBot = max(yForPrice(c.open), yForPrice(c.close))
                 drawRect(col, Offset(x - bodyW / 2f, yTop), Size(bodyW, max(2f, yBot - yTop)))
-
-                // Highlight forming candle subtly
-                if (!c.isClosed) {
-                    drawLine(
-                        ChartColors.Selection.copy(alpha = 0.7f),
-                        Offset(0f, yForPrice(c.close)),
-                        Offset(plotW, yForPrice(c.close)),
-                        strokeWidth = 1f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f))
-                    )
-                }
 
                 // Highlight selected candle
                 if (selection is ChartSelection.CandleSelection && selection.openTimeMs == c.openTimeMs) {

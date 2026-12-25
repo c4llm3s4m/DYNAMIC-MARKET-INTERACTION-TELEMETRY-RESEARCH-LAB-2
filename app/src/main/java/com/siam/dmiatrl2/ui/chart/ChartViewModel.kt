@@ -80,6 +80,7 @@ data class ChartUiState(
     val oiCoverage: OiCoverageState = OiCoverageState(),
     val liveStreamState: LiveStreamState = LiveStreamState.IDLE,
     val lastTickAtMs: Long? = null,
+    val serverTimeOffsetMs: Long = 0L,
     val returnToLatestToken: Int = 0,
     val snapshotCheckNote: String? = null,
     val localSnapshot: TelemetrySnapshot? = null,
@@ -115,6 +116,9 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         },
         onGapFillNeeded = { sym, tf ->
             gapFillFromRest(sym, tf)
+        },
+        onServerTimeOffset = { offsetMs ->
+            _uiState.update { it.copy(serverTimeOffsetMs = offsetMs) }
         }
     )
 
@@ -124,6 +128,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     private var oiJob: Job? = null
     private var indicatorJob: Job? = null
     private var localEngineJob: Job? = null
+    private var gapFillJob: Job? = null
     private var olderExhaustedForKey = HashSet<String>()
 
     private val _uiState = MutableStateFlow(ChartUiState())
@@ -153,7 +158,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 statusNotice = null,
                 localSnapshot = null,
                 localEngineNote = null,
-                matchedLocalSnapshot = null
+                matchedLocalSnapshot = null,
+                returnToLatestToken = it.returnToLatestToken + 1
             )
         }
         loadMarket(clean, _uiState.value.timeframe)
@@ -170,7 +176,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 statusNotice = null,
                 localSnapshot = null,
                 localEngineNote = null,
-                matchedLocalSnapshot = null
+                matchedLocalSnapshot = null,
+                returnToLatestToken = it.returnToLatestToken + 1
             )
         }
         loadMarket(_uiState.value.symbol, timeframe)
@@ -195,48 +202,62 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Handles incoming Binance USD-M Futures `@kline_{interval}` ticks:
-     * - Forming (`x = false`): upserts trailing bar in memory ONLY (zero SQLite writes!).
-     * - Closed (`x = true`): persists to SQLite, recomputes indicators, notifies listeners.
+     * Atomically applies incoming Binance USD-M Futures `@kline_{interval}` ticks inside `_uiState.update`:
+     * - Allocation-light O(1)-tail upsert (zero `sortedMapOf` churn per tick).
+     * - Short-circuits stale, duplicate, and closed->forming downgrades cleanly.
+     * - Recomputes decoupled indicators on bar close OR when a new bar opens (prevents RAVV vanishing!).
      * - NEVER overwrites or shifts user `selection`, `crosshairIndex`, or `pendingRangeStart`.
      */
     private fun handleLiveKlineUpdate(symbol: String, timeframe: ChartTimeframe, candle: OhlcvCandle) {
-        val state = _uiState.value
-        if (state.symbol != symbol || state.timeframe != timeframe) return
-        val key = "$symbol|${timeframe.apiValue}"
-        val updated = BinanceKlineWsParser.upsertLiveCandle(state.window.allAscending(), candle)
-        if (updated === state.window.allAscending()) return
+        var barAppended = false
+        var updatedWindow: MergedCandleWindow? = null
 
-        memoryCandles[key] = updated
-        val merged = CandleWindowMerger.merge(emptyList(), updated, timeframe)
-        _uiState.update {
-            it.copy(
-                window = merged,
+        _uiState.update { current ->
+            if (current.symbol != symbol || current.timeframe != timeframe) return@update current
+            val res = BinanceKlineWsParser.upsertLiveWindow(current.window, candle)
+            if (!res.changed) return@update current
+            barAppended = res.barAppended
+            updatedWindow = res.window
+            current.copy(
+                window = res.window,
                 lastTickAtMs = System.currentTimeMillis()
             )
+        }
+
+        val snapWindow = updatedWindow ?: return
+
+        if (candle.isClosed || barAppended) {
+            val key = "$symbol|${timeframe.apiValue}"
+            memoryCandles[key] = snapWindow.allAscending()
+            recomputeIndicators()
         }
         if (candle.isClosed) {
             viewModelScope.launch {
                 store.upsertCandles(symbol, timeframe, listOf(candle))
             }
-            recomputeIndicators()
             onLiveCandleClosed?.invoke(symbol, timeframe, candle)
         }
     }
 
-    /** REST gap-fill triggered on foreground resume or reconnect so missed candles are never skipped. */
+    /** Cancellable REST gap-fill triggered on foreground resume or reconnect. */
     private fun gapFillFromRest(symbol: String, timeframe: ChartTimeframe) {
-        viewModelScope.launch {
+        gapFillJob?.cancel()
+        gapFillJob = viewModelScope.launch {
             if (!isNetworkConnected()) return@launch
             runCatching {
                 api.fetchKlines(symbol, timeframe, limit = 100)
             }.onSuccess { fetched ->
-                val cur = _uiState.value
-                if (cur.symbol != symbol || cur.timeframe != timeframe || fetched.isEmpty()) return@onSuccess
+                if (fetched.isEmpty()) return@onSuccess
+                var mergedForSideEffects: MergedCandleWindow? = null
+                _uiState.update { cur ->
+                    if (cur.symbol != symbol || cur.timeframe != timeframe) return@update cur
+                    val merged = CandleWindowMerger.merge(cur.window.allAscending(), fetched, timeframe)
+                    mergedForSideEffects = merged
+                    cur.copy(window = merged)
+                }
+                val finalMerged = mergedForSideEffects ?: return@onSuccess
                 store.upsertCandles(symbol, timeframe, fetched)
-                val merged = CandleWindowMerger.merge(cur.window.allAscending(), fetched, timeframe)
-                memoryCandles["$symbol|${timeframe.apiValue}"] = merged.allAscending()
-                _uiState.update { it.copy(window = merged) }
+                memoryCandles["$symbol|${timeframe.apiValue}"] = finalMerged.allAscending()
                 recomputeIndicators()
             }
         }
@@ -674,6 +695,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         loadJob?.cancel()
         oiJob?.cancel()
         olderJob?.cancel()
+        gapFillJob?.cancel()
+        wsManager.pause()
         olderExhaustedForKey.remove(key)
 
         loadJob = viewModelScope.launch {
@@ -710,7 +733,6 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(window = merged, isLoading = false, errorMessage = null) }
                     recomputeIndicators()
                     loadOiHistory(symbol, timeframe, merged)
-                    wsManager.subscribe(symbol, timeframe)
                 } else {
                     _uiState.update { it.copy(isLoading = false, errorMessage = "No candles returned for $symbol") }
                 }
@@ -722,6 +744,11 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                             errorMessage = if (cached.isEmpty()) "Load failed: ${e.message}" else "Refresh failed — using cached candles"
                         )
                     }
+                }
+            } finally {
+                // Always start live WS stream when still on this market & online (even if REST failed!)
+                if (_uiState.value.symbol == symbol && _uiState.value.timeframe == timeframe && isNetworkConnected()) {
+                    wsManager.subscribe(symbol, timeframe)
                 }
             }
         }
@@ -883,6 +910,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         oiJob?.cancel()
         indicatorJob?.cancel()
         localEngineJob?.cancel()
+        gapFillJob?.cancel()
         store.close()
         super.onCleared()
     }

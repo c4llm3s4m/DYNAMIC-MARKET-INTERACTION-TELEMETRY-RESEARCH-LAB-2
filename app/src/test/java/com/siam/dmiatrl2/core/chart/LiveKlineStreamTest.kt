@@ -132,4 +132,66 @@ class LiveKlineStreamTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun parseKlineFrame_extractsServerEventTimeAndClampsOffset() {
+        val parsed = BinanceKlineWsParser.parseKlineFrame(frame(closed = false))
+        assertNotNull(parsed)
+        assertEquals(1_735_200_030_000L, parsed!!.eventTimeMs)
+        assertEquals(2_000L, BinanceKlineWsParser.computeServerTimeOffsetMs(1_735_200_030_000L, 1_735_200_028_000L))
+        assertEquals(-1_500L, BinanceKlineWsParser.computeServerTimeOffsetMs(1_735_200_030_000L, 1_735_200_031_500L))
+        // Bogus skew > 10 minutes must be rejected cleanly
+        assertNull(BinanceKlineWsParser.computeServerTimeOffsetMs(1_735_200_030_000L, 1_735_202_000_000L))
+        assertNull(BinanceKlineWsParser.computeServerTimeOffsetMs(null, 1_735_200_030_000L))
+    }
+
+    @Test
+    fun upsertLiveWindow_shortCircuitsStaleDuplicates_andReusesClosedListOnFormingTicks() {
+        val b1Open = 1_735_200_000_000L
+        val b2Open = 1_735_200_060_000L
+        val b3Open = 1_735_200_120_000L
+        val closed1 = OhlcvCandle(b1Open, b1Open + 59_999L, 100.0, 101.0, 99.0, 100.5, 10.0, isClosed = true)
+        val forming2 = OhlcvCandle(b2Open, b2Open + 59_999L, 100.5, 102.0, 100.0, 101.5, 8.0, isClosed = false)
+        val forming2Tick = forming2.copy(high = 103.0, close = 102.5, volume = 12.0)
+        val closed2 = forming2Tick.copy(isClosed = true)
+        val forming3 = OhlcvCandle(b3Open, b3Open + 59_999L, 102.5, 103.5, 102.0, 103.0, 3.0, isClosed = false)
+        val staleOld = closed1.copy(openTimeMs = b1Open - 60_000L, closeTimeMs = b1Open - 1L)
+
+        val initial = MergedCandleWindow(closedCandles = listOf(closed1), formingCandle = forming2)
+
+        // Forming tick updates formingCandle while keeping the exact same closedCandles list instance
+        val tickRes = BinanceKlineWsParser.upsertLiveWindow(initial, forming2Tick)
+        assertTrue(tickRes.changed)
+        assertFalse(tickRes.barAppended)
+        assertTrue("closedCandles must not be copied on forming ticks", tickRes.window.closedCandles === initial.closedCandles)
+        assertEquals(102.5, tickRes.window.formingCandle!!.close, 1e-6)
+
+        // Identical duplicate tick must short-circuit with changed = false
+        val dupRes = BinanceKlineWsParser.upsertLiveWindow(tickRes.window, forming2Tick)
+        assertFalse(dupRes.changed)
+        assertFalse(dupRes.barAppended)
+
+        // Stale older tick must short-circuit with changed = false
+        val staleRes = BinanceKlineWsParser.upsertLiveWindow(tickRes.window, staleOld)
+        assertFalse(staleRes.changed)
+
+        // Closing bar moves it to closedCandles and clears formingCandle
+        val closeRes = BinanceKlineWsParser.upsertLiveWindow(tickRes.window, closed2)
+        assertTrue(closeRes.changed)
+        assertFalse(closeRes.barAppended)
+        assertEquals(2, closeRes.window.closedCandles.size)
+        assertNull(closeRes.window.formingCandle)
+
+        // Downgrading closed bar back to forming must be rejected
+        val downgradeRes = BinanceKlineWsParser.upsertLiveWindow(closeRes.window, forming2Tick)
+        assertFalse(downgradeRes.changed)
+
+        // Opening new bar sets barAppended = true (triggers indicator recompute!)
+        val newBarRes = BinanceKlineWsParser.upsertLiveWindow(tickRes.window, forming3)
+        assertTrue(newBarRes.changed)
+        assertTrue(newBarRes.barAppended)
+        assertEquals(2, newBarRes.window.closedCandles.size)
+        assertTrue(newBarRes.window.closedCandles.last().isClosed)
+        assertEquals(b3Open, newBarRes.window.formingCandle!!.openTimeMs)
+    }
 }

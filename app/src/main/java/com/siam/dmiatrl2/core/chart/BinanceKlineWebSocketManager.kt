@@ -33,6 +33,17 @@ enum class LiveStreamState(val label: String) {
     OFFLINE("Offline")
 }
 
+data class ParsedKlineFrame(
+    val candle: OhlcvCandle,
+    val eventTimeMs: Long?
+)
+
+data class LiveWindowUpsertResult(
+    val window: MergedCandleWindow,
+    val changed: Boolean,
+    val barAppended: Boolean
+)
+
 /**
  * Pure-Kotlin Binance Futures `@kline_{interval}` parser, upsert helper, backoff math,
  * and countdown formatter. Zero Android imports for deterministic JVM unit testing.
@@ -44,9 +55,10 @@ object BinanceKlineWsParser {
     const val MAX_BACKOFF_MS = 30_000L
     const val JITTER_FRACTION = 0.20
 
-    /** Parses a Binance USD-M Futures kline WebSocket JSON frame into an [OhlcvCandle]. */
-    fun parseKlineEvent(rawJson: String): OhlcvCandle? {
+    /** Parses a Binance USD-M Futures kline WebSocket JSON frame including server event time `E`. */
+    fun parseKlineFrame(rawJson: String): ParsedKlineFrame? {
         val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val eventTimeMs = root["E"]?.jsonPrimitive?.longOrNull?.takeIf { it > 0L }
         val k = runCatching { root["k"]?.jsonObject }.getOrNull() ?: return null
 
         val openTime = k["t"]?.jsonPrimitive?.longOrNull ?: return null
@@ -72,7 +84,88 @@ object BinanceKlineWsParser {
             isClosed = isClosed,
             takerBuyBaseVolume = takerBuyBase
         )
-        return candle.takeIf { it.isValid() }
+        return if (candle.isValid()) ParsedKlineFrame(candle, eventTimeMs) else null
+    }
+
+    /** Parses a Binance USD-M Futures kline WebSocket JSON frame into an [OhlcvCandle]. */
+    fun parseKlineEvent(rawJson: String): OhlcvCandle? = parseKlineFrame(rawJson)?.candle
+
+    /**
+     * Computes exchange-minus-local clock offset (clamped sensibly to ±10 min to guard against
+     * bogus timestamps) so the bar countdown tracks Binance server time accurately.
+     */
+    fun computeServerTimeOffsetMs(eventTimeMs: Long?, localReceivedMs: Long): Long? {
+        if (eventTimeMs == null || eventTimeMs <= 0L) return null
+        val diff = eventTimeMs - localReceivedMs
+        return diff.takeIf { it in -600_000L..600_000L }
+    }
+
+    /**
+     * Allocation-light O(1)-tail upsert directly on [MergedCandleWindow] (zero `sortedMapOf`
+     * churn per live tick).
+     * - Stale older `openTimeMs`, closed->forming downgrades, and identical ticks return `changed = false`.
+     * - Forming ticks update ONLY `formingCandle` without copying `closedCandles`.
+     * - Strictly newer bars finalize the prior forming bar and set `barAppended = true`.
+     */
+    fun upsertLiveWindow(window: MergedCandleWindow, incoming: OhlcvCandle): LiveWindowUpsertResult {
+        if (!incoming.isValid()) return LiveWindowUpsertResult(window, changed = false, barAppended = false)
+        val last = window.formingCandle ?: window.closedCandles.lastOrNull()
+            ?: return LiveWindowUpsertResult(
+                window = if (incoming.isClosed) {
+                    window.copy(closedCandles = listOf(incoming), formingCandle = null)
+                } else {
+                    window.copy(closedCandles = emptyList(), formingCandle = incoming)
+                },
+                changed = true,
+                barAppended = true
+            )
+
+        return when {
+            incoming.openTimeMs < last.openTimeMs -> {
+                LiveWindowUpsertResult(window, changed = false, barAppended = false)
+            }
+            incoming.openTimeMs == last.openTimeMs -> {
+                if (last.isClosed && !incoming.isClosed) {
+                    return LiveWindowUpsertResult(window, changed = false, barAppended = false)
+                }
+                if (last == incoming) {
+                    return LiveWindowUpsertResult(window, changed = false, barAppended = false)
+                }
+                if (incoming.isClosed) {
+                    val nextClosed = if (window.formingCandle != null) {
+                        window.closedCandles + incoming
+                    } else {
+                        window.closedCandles.dropLast(1) + incoming
+                    }
+                    LiveWindowUpsertResult(
+                        window = window.copy(closedCandles = nextClosed, formingCandle = null),
+                        changed = true,
+                        barAppended = false
+                    )
+                } else {
+                    // Forming tick on active bar: zero copy of closedCandles!
+                    LiveWindowUpsertResult(
+                        window = window.copy(formingCandle = incoming),
+                        changed = true,
+                        barAppended = false
+                    )
+                }
+            }
+            else -> {
+                // Strictly newer bar opened: finalize prior forming bar into closedCandles
+                val baseClosed = if (window.formingCandle != null) {
+                    window.closedCandles + window.formingCandle.copy(isClosed = true)
+                } else {
+                    window.closedCandles
+                }
+                val nextWindow = if (incoming.isClosed) {
+                    window.copy(closedCandles = baseClosed + incoming, formingCandle = null)
+                } else {
+                    window.copy(closedCandles = baseClosed, formingCandle = incoming)
+                }
+                LiveWindowUpsertResult(window = nextWindow, changed = true, barAppended = true)
+            }
+        }
     }
 
     /**
@@ -142,6 +235,7 @@ class BinanceKlineWebSocketManager(
     private val onStateChanged: (LiveStreamState) -> Unit,
     private val onKlineUpdate: (symbol: String, timeframe: ChartTimeframe, candle: OhlcvCandle) -> Unit,
     private val onGapFillNeeded: (symbol: String, timeframe: ChartTimeframe) -> Unit = { _, _ -> },
+    private val onServerTimeOffset: (Long) -> Unit = {},
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val client: OkHttpClient = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
@@ -254,14 +348,17 @@ class BinanceKlineWebSocketManager(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!isCallbackValid(webSocket)) return
-                val candle = BinanceKlineWsParser.parseKlineEvent(text)
-                if (candle != null) {
+                val parsed = BinanceKlineWsParser.parseKlineFrame(text)
+                if (parsed != null) {
+                    val now = clockMs()
                     attemptCount.set(0)
-                    lastTickAtMs.set(clockMs())
+                    lastTickAtMs.set(now)
+                    BinanceKlineWsParser.computeServerTimeOffsetMs(parsed.eventTimeMs, now)
+                        ?.let(onServerTimeOffset)
                     if (currentState != LiveStreamState.LIVE) {
                         emitState(LiveStreamState.LIVE)
                     }
-                    onKlineUpdate(symbol, timeframe, candle)
+                    onKlineUpdate(symbol, timeframe, parsed.candle)
                 } else if (text.contains("\"result\":null")) {
                     // Valid server ACK resets backoff counter
                     attemptCount.set(0)
@@ -269,6 +366,7 @@ class BinanceKlineWebSocketManager(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (!isCallbackValid(webSocket)) return
                 webSocket.close(1000, null)
             }
 

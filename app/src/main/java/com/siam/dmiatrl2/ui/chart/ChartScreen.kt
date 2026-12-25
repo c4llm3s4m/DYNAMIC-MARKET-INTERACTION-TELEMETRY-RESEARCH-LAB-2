@@ -120,8 +120,10 @@ fun ChartScreen(
     }
 
     val candles = state.window.allAscending()
-    val trailingCloseMs = candles.lastOrNull()?.takeIf { !it.isClosed }?.closeTimeMs
-    val countdownText = trailingCloseMs?.let { BinanceKlineWsParser.formatCountdown(it - nowMs) }
+    val liveCandle = candles.lastOrNull()
+    val trailingCloseMs = liveCandle?.takeIf { !it.isClosed }?.closeTimeMs
+    val exchangeNowMs = nowMs + state.serverTimeOffsetMs
+    val countdownText = trailingCloseMs?.let { BinanceKlineWsParser.formatCountdown(it - exchangeNowMs) }
     val readoutIdx = state.crosshairIndex ?: candles.lastIndex.takeIf { it >= 0 }
     val readoutCandle = readoutIdx?.let { candles.getOrNull(it) }
     val utcFmt = remember {
@@ -161,7 +163,8 @@ fun ChartScreen(
                     Icon(Icons.Default.ArrowDropDown, contentDescription = "Select symbol", tint = TextSec, modifier = Modifier.size(18.dp))
                 }
             }
-            readoutCandle?.let { c ->
+            // Header ALWAYS displays the live trailing candle price (crosshair stays in the OHLCV strip below)
+            liveCandle?.let { c ->
                 val col = if (c.close >= c.open) BullGreen else BearRed
                 Text(
                     text = formatPriceShort(c.close, state.activeMeta.pricePrecision),
