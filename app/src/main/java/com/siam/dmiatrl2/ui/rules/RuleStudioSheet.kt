@@ -70,6 +70,8 @@ import com.siam.dmiatrl2.core.rules.RuleLogicOp
 import com.siam.dmiatrl2.core.rules.TelemetryCategory
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
 import com.siam.dmiatrl2.core.harvester.LocalMlHarvestStore
+import com.siam.dmiatrl2.core.market.MarketUniverseSelector
+import com.siam.dmiatrl2.core.market.ScanScopeMode
 import java.util.Locale
 
 private val BgDark = Color(0xFF0D1117)
@@ -90,7 +92,8 @@ private val WarnAmber = Color(0xFFF59E0B)
 @Composable
 fun RuleStudioSheet(
     viewModel: RuleStudioViewModel,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onJumpToChartMatch: (symbol: String, timeframe: ChartTimeframe, barOpenTimeMs: Long?) -> Unit = { _, _, _ -> }
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
@@ -135,7 +138,7 @@ fun RuleStudioSheet(
                         else -> TextSec
                     }
                     Text(
-                        "Local: ${state.scheduler.statusNote} · ${state.scheduler.watchlist.size} sym · ${state.scheduler.timeframes.size} TF",
+                        "Local: ${state.scheduler.statusNote} · ${state.scheduler.effectiveSymbols().size} sym · ${state.scheduler.timeframes.size} TF",
                         color = hc, fontSize = 10.sp, maxLines = 1
                     )
                 }
@@ -214,6 +217,12 @@ fun RuleStudioSheet(
                 viewModel.dismissEvaluationReport()
                 viewModel.seedMethod3FromSnapshot(snap)
             },
+            onJumpToChart = { sym, tfStr, barOpenMs ->
+                val tf = ChartTimeframe.entries.firstOrNull { it.apiValue.equals(tfStr, ignoreCase = true) }
+                    ?: ChartTimeframe.M15
+                viewModel.dismissEvaluationReport()
+                onJumpToChartMatch(sym, tf, barOpenMs.takeIf { it > 0L })
+            },
             onDismiss = { viewModel.dismissEvaluationReport() }
         )
     }
@@ -261,18 +270,28 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                         onClick = {
                             if (state.scheduler.isRunning) viewModel.pauseScheduler()
                             else {
-                                viewModel.setWatchlistFromCsv(watchlistInput)
+                                if (state.scheduler.scopeMode == ScanScopeMode.CUSTOM_WATCHLIST) {
+                                    viewModel.setWatchlistFromCsv(watchlistInput)
+                                }
                                 viewModel.startScheduler()
                             }
                         }
                     ) {
                         Text(if (state.scheduler.isRunning) "Pause" else "Start", fontSize = 11.sp)
                     }
-                    OutlinedButton(onClick = {
-                        viewModel.setWatchlistFromCsv(watchlistInput)
-                        viewModel.scanOnce()
-                    }) {
-                        Text("Scan Once", fontSize = 11.sp, color = BullGreen)
+                    if (state.scheduler.isScanningNow) {
+                        OutlinedButton(onClick = { viewModel.cancelScan() }) {
+                            Text("Cancel", fontSize = 11.sp, color = BearRed)
+                        }
+                    } else {
+                        OutlinedButton(onClick = {
+                            if (state.scheduler.scopeMode == ScanScopeMode.CUSTOM_WATCHLIST) {
+                                viewModel.setWatchlistFromCsv(watchlistInput)
+                            }
+                            viewModel.scanOnce()
+                        }) {
+                            Text("Scan Once", fontSize = 11.sp, color = BullGreen)
+                        }
                     }
                     listOf(ChartTimeframe.M1, ChartTimeframe.M5, ChartTimeframe.M15, ChartTimeframe.H1).forEach { tf ->
                         val active = tf in state.scheduler.timeframes
@@ -291,13 +310,108 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                         }
                     }
                 }
-                OutlinedTextField(
-                    value = watchlistInput,
-                    onValueChange = { watchlistInput = it },
-                    label = { Text("Watchlist (comma-separated)", fontSize = 10.sp) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                // Progress bar during multi-symbol sweeps
+                if (state.scheduler.isScanningNow && state.scheduler.totalInCycle > 0) {
+                    val frac = (state.scheduler.scannedInCycle.toFloat() / state.scheduler.totalInCycle.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        modifier = Modifier.fillMaxWidth().height(3.dp),
+                        color = BullGreen,
+                        trackColor = BorderDark
+                    )
+                }
+                // Scan Scope selector (Custom unlimited / Top-N by 24h vol / Active Universe)
+                val uniCount = state.scheduler.universeSymbols.size
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Scope:", color = TextSec, fontSize = 9.5.sp)
+                    ScanScopeMode.entries.forEach { mode ->
+                        val sel = state.scheduler.scopeMode == mode
+                        val label = when (mode) {
+                            ScanScopeMode.CUSTOM_WATCHLIST -> "Custom (${state.scheduler.watchlist.size})"
+                            ScanScopeMode.TOP_BY_VOLUME -> "Top ${state.scheduler.topNCount}"
+                            ScanScopeMode.FULL_UNIVERSE -> if (uniCount > 0) "Universe ($uniCount)" else "Universe"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(5.dp),
+                            color = if (sel) BullGreen.copy(alpha = 0.2f) else BgDark,
+                            border = BorderStroke(1.dp, if (sel) BullGreen else BorderDark),
+                            modifier = Modifier.clickable { viewModel.setScanScopeMode(mode) }
+                        ) {
+                            Text(
+                                label,
+                                color = if (sel) BullGreen else TextSec,
+                                fontSize = 9.5.sp,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = BgDark,
+                        border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.6f)),
+                        modifier = Modifier.clickable(enabled = !state.scheduler.isRefreshingUniverse) {
+                            viewModel.refreshUniverse()
+                        }
+                    ) {
+                        Text(
+                            if (state.scheduler.isRefreshingUniverse) "Refreshing…" else "↻ Universe",
+                            color = if (state.scheduler.isRefreshingUniverse) WarnAmber else AccentCyan,
+                            fontSize = 9.5.sp,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                when (state.scheduler.scopeMode) {
+                    ScanScopeMode.CUSTOM_WATCHLIST -> {
+                        OutlinedTextField(
+                            value = watchlistInput,
+                            onValueChange = { watchlistInput = it },
+                            label = { Text("Watchlist (comma-separated, unlimited)", fontSize = 10.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    ScanScopeMode.TOP_BY_VOLUME -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Top N:", color = TextSec, fontSize = 9.5.sp)
+                            MarketUniverseSelector.TOP_N_PRESETS.forEach { n ->
+                                val sel = state.scheduler.topNCount == n
+                                Surface(
+                                    shape = RoundedCornerShape(5.dp),
+                                    color = if (sel) AccentCyan.copy(alpha = 0.2f) else BgDark,
+                                    border = BorderStroke(1.dp, if (sel) AccentCyan else BorderDark),
+                                    modifier = Modifier.clickable { viewModel.setTopNCount(n) }
+                                ) {
+                                    Text(
+                                        "$n",
+                                        color = if (sel) AccentCyan else TextSec,
+                                        fontSize = 9.5.sp,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            if (uniCount == 0) {
+                                Text("Tap ↻ Universe first", color = WarnAmber, fontSize = 9.sp)
+                            }
+                        }
+                    }
+                    ScanScopeMode.FULL_UNIVERSE -> {
+                        Text(
+                            if (uniCount > 0) "Sweeps all $uniCount active USDT-M perpetuals via rate limiter (soft 1800, pause 2000, Retry-After on 429/418)."
+                            else "No discovered universe cached yet — tap ↻ Universe.",
+                            color = if (uniCount > 0) TextSec else WarnAmber,
+                            fontSize = 9.sp
+                        )
+                    }
+                }
                 RecordingConfigEditorRow(
                     config = state.recordingConfig,
                     onApply = viewModel::updateRecordingConfig
@@ -470,6 +584,11 @@ private fun VisualBuilderBody(state: RuleStudioUiState, viewModel: RuleStudioVie
             onTimeframe = { tf -> viewModel.updateDraftRule { it.copy(timeframeScope = tf) } },
             onLogic = { l -> viewModel.updateDraftRule { it.copy(rootLogic = l) } }
         )
+        SymbolScopeToggleRow(
+            symbolScope = draft.symbolScope,
+            sourceSymbol = draft.provenance?.symbol,
+            onChange = { next -> viewModel.updateDraftRule { it.copy(symbolScope = next) } }
+        )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
                 value = cooldownText,
@@ -596,12 +715,29 @@ private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudio
                 onTimeframe = { tf -> viewModel.updateDraftRule { it.copy(timeframeScope = tf) } },
                 onLogic = { l -> viewModel.updateDraftRule { it.copy(rootLogic = l) } }
             )
+            SymbolScopeToggleRow(
+                symbolScope = draft.symbolScope,
+                sourceSymbol = draft.provenance?.symbol,
+                onChange = { next -> viewModel.updateDraftRule { it.copy(symbolScope = next) } }
+            )
             OutlinedTextField(
                 value = query, onValueChange = { query = it },
                 label = { Text("Filter fields (keeps selections)") }, singleLine = true, modifier = Modifier.fillMaxWidth()
             )
             val totalSelected = draft.groups.sumOf { g -> g.conditions.count { it.enabled } }
-            Text("Selected conditions: $totalSelected · Provenance: ${draft.provenance?.source?.label ?: "?"}${draft.provenance?.relativeStepLabel?.let { " ($it)" } ?: ""}", color = AccentCyan, fontSize = 10.sp)
+            val scopeNote = if (draft.symbolScope.isNullOrBlank()) "All Symbols (cross-symbol)" else "Only ${draft.symbolScope}"
+            Text(
+                "Selected conditions: $totalSelected · Scope: $scopeNote · Provenance: ${draft.provenance?.source?.label ?: "?"}${draft.provenance?.symbol?.let { " ($it)" } ?: ""}${draft.provenance?.relativeStepLabel?.let { " [$it]" } ?: ""}",
+                color = AccentCyan,
+                fontSize = 10.sp
+            )
+            if (draft.symbolScope.isNullOrBlank() && !draft.provenance?.symbol.isNullOrBlank()) {
+                Text(
+                    "Note: Symbol scope defaults to All Symbols (empty) so this ${draft.provenance?.symbol} pattern can be tested cross-symbol immediately. Tap 'Only ${draft.provenance?.symbol}' above to restrict it.",
+                    color = WarnAmber,
+                    fontSize = 9.sp
+                )
+            }
 
             val q = query.trim().lowercase(Locale.US)
             draft.groups.forEach { grp ->
@@ -815,6 +951,7 @@ private fun CompactFilterBar(
 private fun EvaluationReportDialog(
     report: RuleEvaluationRunReport,
     onSeedMethod3: (com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot) -> Unit,
+    onJumpToChart: (symbol: String, timeframe: String, barOpenTimeMs: Long) -> Unit,
     onDismiss: () -> Unit
 ) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -831,7 +968,7 @@ private fun EvaluationReportDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Evaluation Report: ${report.ruleName}", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    Text("rev.${report.ruleRevision} · ${report.source.label} · ${report.ruleDirection.label}", color = AccentCyan, fontSize = 10.sp)
+                    Text("rev.${report.ruleRevision} · ${report.source.label} · ${report.ruleDirection.label} · Scope: ${report.symbolScopeLabel}", color = AccentCyan, fontSize = 10.sp)
                 }
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close report", tint = TextSec) }
             }
@@ -840,9 +977,45 @@ private fun EvaluationReportDialog(
                 Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("Rows scanned: ${report.totalRowsScanned} · Matches: ${report.matches.size}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Symbols: ${report.symbolsMatched} matched / ${report.symbolsScanned} scanned (${report.symbolsSkippedMissing} missing)",
+                            color = AccentCyan,
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
                         Text("Cooldown suppressed: ${report.suppressedByCooldown} · Missing-field skips: ${report.skippedDueToMissingFields}", color = WarnAmber, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                         if (report.matchesBySymbol.isNotEmpty()) {
-                            Text("By symbol: ${report.matchesBySymbol.entries.joinToString { "${it.key}=${it.value}" }}", color = BullGreen, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                            Text("Tap a symbol chip to jump to its matching bar:", color = TextSec, fontSize = 9.sp)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                report.matchesBySymbol.entries.forEach { (sym, count) ->
+                                    val firstMatch = report.matches.firstOrNull { it.snapshot.symbol == sym }
+                                    Surface(
+                                        shape = RoundedCornerShape(5.dp),
+                                        color = BullGreen.copy(alpha = 0.16f),
+                                        border = BorderStroke(1.dp, BullGreen.copy(alpha = 0.6f)),
+                                        modifier = Modifier.clickable {
+                                            if (firstMatch != null) {
+                                                onJumpToChart(
+                                                    firstMatch.snapshot.symbol,
+                                                    firstMatch.snapshot.timeframe,
+                                                    firstMatch.snapshot.barOpenTimeMs
+                                                )
+                                            }
+                                        }
+                                    ) {
+                                        Text(
+                                            "$sym=$count ↗",
+                                            color = BullGreen,
+                                            fontSize = 9.5.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                         if (report.matchesByTimeframe.isNotEmpty()) {
                             Text("By TF: ${report.matchesByTimeframe.entries.joinToString { "${it.key}=${it.value}" }}", color = AccentCyan, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
@@ -859,15 +1032,22 @@ private fun EvaluationReportDialog(
                         items(report.matches, key = { it.snapshot.observationId }) { m ->
                             Surface(
                                 shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    onJumpToChart(m.snapshot.symbol, m.snapshot.timeframe, m.snapshot.barOpenTimeMs)
+                                }
                             ) {
-                                Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("${m.snapshot.symbol} · ${m.snapshot.timeframe}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                         Text("${m.matchedConditions}/${m.evaluatedConditions} conds · ${m.snapshot.provenance.label}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                                     }
+                                    OutlinedButton(onClick = {
+                                        onJumpToChart(m.snapshot.symbol, m.snapshot.timeframe, m.snapshot.barOpenTimeMs)
+                                    }) {
+                                        Text("Chart", fontSize = 10.sp, color = BullGreen)
+                                    }
                                     OutlinedButton(onClick = { onSeedMethod3(m.snapshot) }) {
-                                        Text("From Match", fontSize = 10.sp, color = AccentCyan)
+                                        Text("Draft", fontSize = 10.sp, color = AccentCyan)
                                     }
                                 }
                             }
@@ -1069,6 +1249,52 @@ private fun RecordingConfigEditorRow(
                 }) {
                     Text("Apply", fontSize = 10.sp, color = BullGreen)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SymbolScopeToggleRow(
+    symbolScope: String?,
+    sourceSymbol: String?,
+    onChange: (String?) -> Unit
+) {
+    val allSelected = symbolScope.isNullOrBlank()
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("Symbol Scope:", color = TextSec, fontSize = 9.5.sp)
+        Surface(
+            shape = RoundedCornerShape(5.dp),
+            color = if (allSelected) BullGreen.copy(alpha = 0.2f) else BgDark,
+            border = BorderStroke(1.dp, if (allSelected) BullGreen else BorderDark),
+            modifier = Modifier.clickable { onChange(null) }
+        ) {
+            Text(
+                "All Symbols",
+                color = if (allSelected) BullGreen else TextSec,
+                fontSize = 9.5.sp,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+            )
+        }
+        val candidate = sourceSymbol?.takeIf { it.isNotBlank() } ?: symbolScope?.takeIf { it.isNotBlank() }
+        if (candidate != null) {
+            val isRestricted = symbolScope.equals(candidate, ignoreCase = true)
+            Surface(
+                shape = RoundedCornerShape(5.dp),
+                color = if (isRestricted) WarnAmber.copy(alpha = 0.2f) else BgDark,
+                border = BorderStroke(1.dp, if (isRestricted) WarnAmber else BorderDark),
+                modifier = Modifier.clickable { onChange(candidate.uppercase(Locale.US)) }
+            ) {
+                Text(
+                    "Only ${candidate.uppercase(Locale.US)}",
+                    color = if (isRestricted) WarnAmber else TextSec,
+                    fontSize = 9.5.sp,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
             }
         }
     }

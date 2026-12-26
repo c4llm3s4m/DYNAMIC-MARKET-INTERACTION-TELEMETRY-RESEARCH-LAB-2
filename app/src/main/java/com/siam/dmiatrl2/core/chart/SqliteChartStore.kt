@@ -3,6 +3,7 @@ package com.siam.dmiatrl2.core.chart
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.siam.dmiatrl2.core.market.MarketUniverseSnapshot
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -85,6 +86,16 @@ class SqliteChartStore(context: Context) :
                 bar_open_ms INTEGER NOT NULL,
                 captured_at_ms INTEGER NOT NULL,
                 provenance TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            ) WITHOUT ROWID
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS $TABLE_UNIVERSE (
+                quote_asset TEXT NOT NULL PRIMARY KEY,
+                fetched_at_ms INTEGER NOT NULL,
+                symbol_count INTEGER NOT NULL,
                 payload_json TEXT NOT NULL
             ) WITHOUT ROWID
             """.trimIndent()
@@ -314,12 +325,47 @@ class SqliteChartStore(context: Context) :
             ) > 0
         }
 
+    suspend fun upsertMarketUniverse(snapshot: MarketUniverseSnapshot) = withContext(Dispatchers.IO) {
+        if (snapshot.symbols.isEmpty()) return@withContext
+        val quote = snapshot.quoteAsset.trim().uppercase().ifEmpty { "USDT" }
+        val normalized = snapshot.copy(quoteAsset = quote)
+        val stmt = writableDatabase.compileStatement(
+            """
+            INSERT OR REPLACE INTO $TABLE_UNIVERSE (
+                quote_asset, fetched_at_ms, symbol_count, payload_json
+            ) VALUES (?, ?, ?, ?)
+            """.trimIndent()
+        )
+        stmt.bindString(1, quote)
+        stmt.bindLong(2, normalized.fetchedAtMs)
+        stmt.bindLong(3, normalized.symbols.size.toLong())
+        stmt.bindString(4, json.encodeToString(MarketUniverseSnapshot.serializer(), normalized))
+        stmt.executeInsert()
+        stmt.close()
+    }
+
+    suspend fun loadMarketUniverse(quoteAsset: String = "USDT"): MarketUniverseSnapshot? =
+        withContext(Dispatchers.IO) {
+            val quote = quoteAsset.trim().uppercase().ifEmpty { "USDT" }
+            readableDatabase.rawQuery(
+                "SELECT payload_json FROM $TABLE_UNIVERSE WHERE quote_asset = ? LIMIT 1",
+                arrayOf(quote)
+            ).use { c ->
+                if (c.moveToFirst()) {
+                    runCatching {
+                        json.decodeFromString(MarketUniverseSnapshot.serializer(), c.getString(0))
+                    }.getOrNull()
+                } else null
+            }
+        }
+
     companion object {
         const val DB_NAME = "dmiatrl2_chart.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
         const val TABLE_CANDLES = "candles"
         const val COL_TAKER_BUY_BASE_VOL = "taker_buy_base_volume"
         private const val TABLE_OI = "oi_samples"
         private const val TABLE_CHART_OBS = "chart_observations"
+        private const val TABLE_UNIVERSE = "market_universe"
     }
 }

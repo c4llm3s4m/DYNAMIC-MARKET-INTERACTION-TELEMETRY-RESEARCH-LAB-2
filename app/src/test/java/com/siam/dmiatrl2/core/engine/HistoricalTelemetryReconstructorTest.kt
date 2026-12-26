@@ -155,7 +155,10 @@ class HistoricalTelemetryReconstructorTest {
         assertFalse(draft.enabled)
         assertEquals(ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED, draft.provenance?.source)
         assertEquals(target.closeTimeMs, draft.provenance?.referenceTimestampMs)
-        assertEquals("ADAUSDT", draft.symbolScope)
+        // Part 2: Method 3 defaults symbolScope to null (All Symbols) for cross-symbol testing,
+        // while preserving originating symbol strictly in provenance.
+        assertEquals(null, draft.symbolScope)
+        assertEquals("ADAUSDT", draft.provenance?.symbol)
         assertEquals(ChartTimeframe.M15, draft.timeframeScope)
         // Missing fields must never become rule conditions
         val fieldIds = draft.groups.flatMap { g -> g.conditions.map { it.fieldId } }

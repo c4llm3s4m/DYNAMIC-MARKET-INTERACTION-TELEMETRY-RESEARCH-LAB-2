@@ -42,6 +42,12 @@ class MainActivity : ComponentActivity() {
                     chartViewModel.externalPersistedSnapshotProvider = { sym, tf, barCloseMs ->
                         ruleStudioViewModel.findPersistedSnapshotForBar(sym, tf, barCloseMs)
                     }
+                    chartViewModel.onUniverseUpdated = { snap ->
+                        ruleStudioViewModel.syncUniverseFromChart(snap)
+                    }
+                    ruleStudioViewModel.onUniverseRefreshed = { snap ->
+                        chartViewModel.syncUniverseFromStudio(snap)
+                    }
                 }
 
                 ChartScreen(
@@ -60,7 +66,11 @@ class MainActivity : ComponentActivity() {
                 if (showRuleStudio) {
                     RuleStudioSheet(
                         viewModel = ruleStudioViewModel,
-                        onDismiss = { showRuleStudio = false }
+                        onDismiss = { showRuleStudio = false },
+                        onJumpToChartMatch = { sym, tf, barOpenMs ->
+                            showRuleStudio = false
+                            chartViewModel.jumpToObservation(sym, tf, barOpenMs)
+                        }
                     )
                 }
             }

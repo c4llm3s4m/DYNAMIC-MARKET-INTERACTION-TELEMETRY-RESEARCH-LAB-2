@@ -6,6 +6,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.siam.dmiatrl2.core.chart.BinanceFuturesClient
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.chart.SqliteChartStore
+import com.siam.dmiatrl2.core.market.MarketUniverseSnapshot
+import com.siam.dmiatrl2.core.market.ScanScopeMode
 import com.siam.dmiatrl2.core.engine.PersistedEngineState
 import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
 import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
@@ -97,6 +100,7 @@ data class RuleStudioUiState(
 
 class RuleStudioViewModel(application: Application) : AndroidViewModel(application) {
     private val researchStore = SqliteResearchStore(application)
+    private val chartStore = SqliteChartStore(application)
     private val importer = StreamingMlHarvestImporter()
     private val recordingConfig = BoundedRecordingConfig()
     private val binanceApi = BinanceFuturesClient()
@@ -107,13 +111,17 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         archiveDir = File(application.filesDir, "ml_harvest_archives"),
         config = recordingConfig
     )
+
+    /** Optional hook so ChartViewModel stays synced when Rule Studio refreshes the universe. */
+    var onUniverseRefreshed: ((MarketUniverseSnapshot) -> Unit)? = null
+
     private val scheduler = LocalMarketScheduler(
         scope = viewModelScope,
         api = binanceApi,
         historyBuffer = historyBuffer,
         hysteresisTracker = hysteresisTracker,
         onSnapshotProduced = ::handleLocalSnapshot,
-        onCycleCompleted = { persistEngineState() }
+        onCycleCompleted = { handleCycleCompleted() }
     )
 
     private val _uiState = MutableStateFlow(RuleStudioUiState())
@@ -162,6 +170,14 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 researchStore.upsertOutcomes(changedOutcomes)
             }
             val refreshedOutcomes = if (changedOutcomes.isNotEmpty()) researchStore.loadOutcomes() else outcomes
+            val cachedUniverse = chartStore.loadMarketUniverse("USDT")
+            if (cachedUniverse != null && cachedUniverse.symbols.isNotEmpty()) {
+                scheduler.updateUniverse(
+                    symbols = cachedUniverse.symbols,
+                    quoteVolume24hBySymbol = cachedUniverse.quoteVolume24hBySymbol,
+                    fetchedAtMs = cachedUniverse.fetchedAtMs
+                )
+            }
             val storage = withContext(Dispatchers.IO) {
                 mlHarvestStore.storageSummary(researchStore.dbSizeBytes())
             }
@@ -185,11 +201,50 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun startScheduler() = scheduler.start()
     fun pauseScheduler() = scheduler.pause()
+    fun cancelScan() = scheduler.cancelScan()
     fun scanOnce() = scheduler.scanOnce()
     fun toggleSchedulerTimeframe(tf: ChartTimeframe) = scheduler.toggleTimeframe(tf)
+    fun setScanScopeMode(mode: ScanScopeMode) = scheduler.setScopeMode(mode)
+    fun setTopNCount(n: Int) = scheduler.setTopNCount(n)
     fun setWatchlistFromCsv(raw: String) {
         val list = raw.split(',', ' ', '\n', '\t')
         scheduler.setWatchlist(list)
+    }
+
+    fun syncUniverseFromChart(snapshot: MarketUniverseSnapshot) {
+        if (snapshot.symbols.isEmpty()) return
+        scheduler.updateUniverse(
+            symbols = snapshot.symbols,
+            quoteVolume24hBySymbol = snapshot.quoteVolume24hBySymbol,
+            fetchedAtMs = snapshot.fetchedAtMs
+        )
+    }
+
+    fun refreshUniverse(quoteAsset: String = "USDT") {
+        if (_uiState.value.scheduler.isRefreshingUniverse) return
+        viewModelScope.launch {
+            scheduler.setUniverseRefreshing(true)
+            runCatching {
+                val symbols = binanceApi.fetchActivePerpetuals(quoteAsset)
+                val vols = runCatching { binanceApi.fetchAllTickers24h() }
+                    .getOrDefault(emptyList())
+                    .associate { it.symbol.uppercase() to it.quoteVolume24h }
+                MarketUniverseSnapshot(
+                    quoteAsset = quoteAsset.uppercase(),
+                    symbols = symbols,
+                    fetchedAtMs = System.currentTimeMillis(),
+                    quoteVolume24hBySymbol = vols
+                )
+            }.onSuccess { snap ->
+                chartStore.upsertMarketUniverse(snap)
+                scheduler.updateUniverse(snap.symbols, snap.quoteVolume24hBySymbol, snap.fetchedAtMs)
+                onUniverseRefreshed?.invoke(snap)
+                _uiState.update { it.copy(notice = "Loaded ${snap.symbols.size} active ${snap.quoteAsset} perpetuals.") }
+            }.onFailure { err ->
+                scheduler.setUniverseRefreshing(false)
+                _uiState.update { it.copy(notice = "Universe refresh failed: ${err.message}") }
+            }
+        }
     }
 
     fun latestLocalSnapshotFor(symbol: String, tf: ChartTimeframe): TelemetrySnapshot? =
@@ -202,7 +257,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         barCloseMs: Long
     ): TelemetrySnapshot? = researchStore.findSnapshotForBar(symbol, tf.apiValue, barCloseMs)
 
-    private suspend fun handleLocalSnapshot(snapshot: TelemetrySnapshot) {
+    private suspend fun handleLocalSnapshot(snapshot: TelemetrySnapshot, deferUiReload: Boolean) {
         val enabledRules = _uiState.value.rules.filter { it.enabled }
         val step = eventRecorder.onSnapshot(snapshot, enabledRules)
         val skippedEv = if (step.updatedEvents.isNotEmpty()) {
@@ -218,11 +273,20 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         // + deduplicated daily UTC archive with minFreeSpaceMb guard
         researchStore.upsertSnapshot(snapshot)
         val appendRes = withContext(Dispatchers.IO) { mlHarvestStore.appendSnapshot(snapshot) }
-        val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
-        val events = researchStore.loadEvents()
-        val outcomes = mergeOutcomes(researchStore.loadOutcomes(), _uiState.value.outcomes)
-        val snaps = researchStore.loadSnapshots()
         val totalConflicts = step.conflictsSkippedCount + skippedEv + skippedOut
+
+        if (deferUiReload && step.updatedEvents.isEmpty() && step.updatedOutcomes.isEmpty() &&
+            appendRes !is HarvestAppendResult.BlockedLowSpace && totalConflicts == 0
+        ) {
+            return
+        }
+
+        val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
+        val events = if (step.updatedEvents.isNotEmpty() || !deferUiReload) researchStore.loadEvents() else _uiState.value.events
+        val outcomes = if (step.updatedOutcomes.isNotEmpty() || !deferUiReload) {
+            mergeOutcomes(researchStore.loadOutcomes(), _uiState.value.outcomes)
+        } else _uiState.value.outcomes
+        val snaps = if (!deferUiReload) researchStore.loadSnapshots() else _uiState.value.importedSnapshots
         _uiState.update {
             it.copy(
                 events = events,
@@ -238,6 +302,22 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                         "Local rule triggered ${step.newlyTriggeredCount} event(s) on ${snapshot.symbol} ${snapshot.timeframe}!"
                     else -> it.notice
                 }
+            )
+        }
+    }
+
+    private suspend fun handleCycleCompleted() {
+        persistEngineState()
+        val events = researchStore.loadEvents(limit = 500)
+        val outcomes = mergeOutcomes(researchStore.loadOutcomes(limit = 500), _uiState.value.outcomes)
+        val snaps = researchStore.loadSnapshots()
+        val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
+        _uiState.update {
+            it.copy(
+                events = events,
+                outcomes = outcomes,
+                importedSnapshots = snaps,
+                storageSummary = storage
             )
         }
     }
@@ -326,8 +406,8 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 activeTab = StudioTab.RULES,
-                draftRule = it.draftRule.copy(symbolScope = symbol, timeframeScope = tf),
-                notice = "Context set to $symbol ${tf.label}"
+                draftRule = it.draftRule.copy(symbolScope = null, timeframeScope = tf),
+                notice = "Context set to ${tf.label} · Symbol Scope: All Symbols (chart was $symbol)"
             )
         }
     }
@@ -788,6 +868,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     override fun onCleared() {
         scheduler.pause()
+        chartStore.close()
         researchStore.close()
         super.onCleared()
     }

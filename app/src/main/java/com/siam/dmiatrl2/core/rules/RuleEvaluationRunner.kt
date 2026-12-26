@@ -1,6 +1,7 @@
 package com.siam.dmiatrl2.core.rules
 
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
+import java.util.Locale
 
 enum class EvaluationSource(val label: String) {
     LIVE_SNAPSHOTS("Local Engine Snapshots"),
@@ -27,7 +28,11 @@ data class RuleEvaluationRunReport(
     val suppressedByCooldown: Int,
     val matchesBySymbol: Map<String, Int>,
     val matchesByTimeframe: Map<String, Int>,
-    val missingFieldCounts: Map<String, Int>
+    val missingFieldCounts: Map<String, Int>,
+    val symbolsScanned: Int = 0,
+    val symbolsMatched: Int = 0,
+    val symbolsSkippedMissing: Int = 0,
+    val symbolScopeLabel: String = "All Symbols"
 )
 
 /**
@@ -35,6 +40,7 @@ data class RuleEvaluationRunReport(
  *
  * Semantics:
  * - Evaluates the exact canonical [ResearchRule] regardless of authoring path (JSON / Visual / Method 3).
+ * - Rules with empty/null `symbolScope` evaluate across the FULL active universe (no source-symbol restriction).
  * - Temporarily treats the evaluated copy as active ONLY for this read-only replay pass
  *   (so disabled drafts can be tested without mutating or enabling the persisted rule!).
  * - Missing required condition fields NEVER coerce to `0.0` and are counted honestly.
@@ -51,6 +57,8 @@ object RuleEvaluationRunner {
     ): RuleEvaluationRunReport {
         // Replay evaluates the rule even if saved DISABLED, without modifying the stored rule.
         val replayRule = rule.copy(enabled = true)
+        val scopeLabel = replayRule.symbolScope?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            ?: "All Symbols"
 
         val scoped = snapshots.filter { snap ->
             val symOk = replayRule.symbolScope.isNullOrBlank() ||
@@ -60,8 +68,11 @@ object RuleEvaluationRunner {
             symOk && tfOk
         }
 
+        val scannedSymbolsSet = scoped.mapTo(LinkedHashSet()) { it.symbol.uppercase(Locale.US) }
+        val symbolsWithMissingSet = LinkedHashSet<String>()
+
         // Chronological grouping per (symbol, timeframe) for honest cooldownScans tracking.
-        val bySeries = scoped.groupBy { "${it.symbol.uppercase()}|${it.timeframe.lowercase()}" }
+        val bySeries = scoped.groupBy { "${it.symbol.uppercase(Locale.US)}|${it.timeframe.lowercase(Locale.US)}" }
 
         val acceptedMatches = ArrayList<RuleEvaluationMatch>()
         var skippedMissing = 0
@@ -101,12 +112,17 @@ object RuleEvaluationRunner {
                     }
                     res.missingFields.isNotEmpty() -> {
                         skippedMissing++
+                        symbolsWithMissingSet.add(snap.symbol.uppercase(Locale.US))
                     }
                 }
             }
         }
 
-        val sortedMatches = acceptedMatches.sortedByDescending { it.snapshot.barCloseTimeMs.takeIf { ts -> ts > 0L } ?: it.snapshot.capturedAtMs }
+        val sortedMatches = acceptedMatches.sortedByDescending {
+            it.snapshot.barCloseTimeMs.takeIf { ts -> ts > 0L } ?: it.snapshot.capturedAtMs
+        }
+        val matchedSymbolsSet = sortedMatches.mapTo(LinkedHashSet()) { it.snapshot.symbol.uppercase(Locale.US) }
+        val symbolsSkippedOnlyMissing = symbolsWithMissingSet.count { it !in matchedSymbolsSet }
         val bySymbol = sortedMatches.groupingBy { it.snapshot.symbol }.eachCount()
             .entries.sortedByDescending { it.value }
             .associate { it.key to it.value }
@@ -127,7 +143,11 @@ object RuleEvaluationRunner {
             suppressedByCooldown = suppressedCooldown,
             matchesBySymbol = bySymbol,
             matchesByTimeframe = byTf,
-            missingFieldCounts = missingCounts.entries.sortedByDescending { it.value }.associate { it.key to it.value }
+            missingFieldCounts = missingCounts.entries.sortedByDescending { it.value }.associate { it.key to it.value },
+            symbolsScanned = scannedSymbolsSet.size,
+            symbolsMatched = matchedSymbolsSet.size,
+            symbolsSkippedMissing = symbolsSkippedOnlyMissing,
+            symbolScopeLabel = scopeLabel
         )
     }
 }

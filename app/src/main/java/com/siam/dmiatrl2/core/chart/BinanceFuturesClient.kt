@@ -149,7 +149,8 @@ object BinanceParsers {
         return out.sortedBy { it.openTimeMs }
     }
 
-    fun parseExchangeSymbols(body: String): List<MarketSymbol> {
+    fun parseExchangeSymbols(body: String, quoteAsset: String = "USDT"): List<MarketSymbol> {
+        val targetQuote = quoteAsset.trim().uppercase()
         val dto = runCatching { json.decodeFromString<ExchangeInfoDto>(body) }.getOrNull()
             ?: return emptyList()
         return dto.symbols
@@ -157,7 +158,7 @@ object BinanceParsers {
             .filter {
                 it.contractType == "PERPETUAL" &&
                     it.status == "TRADING" &&
-                    it.quoteAsset == "USDT"
+                    (targetQuote.isEmpty() || it.quoteAsset.equals(targetQuote, ignoreCase = true))
             }
             .map { s ->
                 val rawTick = s.filters
@@ -255,6 +256,25 @@ object BinanceParsers {
             lastPrice = last,
             closeTimeMs = dto.closeTime
         )
+    }
+
+    /** Parses the full array returned by `/fapi/v1/ticker/24hr` (no symbol query param). */
+    fun parseAllTickers24h(body: String): List<EngineTicker24h> {
+        val dtos = runCatching { json.decodeFromString<List<Ticker24hDto>>(body) }.getOrNull()
+            ?: return emptyList()
+        return dtos.mapNotNull { dto ->
+            val sym = dto.symbol.trim().uppercase().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val chg = dto.priceChangePercent.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return@mapNotNull null
+            val qv = dto.quoteVolume.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 } ?: return@mapNotNull null
+            val last = dto.lastPrice.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            EngineTicker24h(
+                symbol = sym,
+                priceChangePct = chg,
+                quoteVolume24h = qv,
+                lastPrice = last,
+                closeTimeMs = dto.closeTime
+            )
+        }
     }
 
     fun parseFundingRateHistory(body: String, fallbackSymbol: String): List<HistoricalFundingPoint> {
@@ -364,12 +384,19 @@ class BinanceFuturesClient(
         .callTimeout(20, TimeUnit.SECONDS)
         .build()
 ) {
-    suspend fun fetchPerpetualSymbols(): List<MarketSymbol> {
+    /**
+     * Fetches active perpetual futures contracts from `/fapi/v1/exchangeInfo` behind the shared
+     * [BinanceRateLimiter]. Filters strictly to `contractType == "PERPETUAL"`, `status == "TRADING"`,
+     * and the given [quoteAsset] (default `"USDT"`).
+     */
+    suspend fun fetchActivePerpetuals(quoteAsset: String = "USDT"): List<MarketSymbol> {
         val body = executeGet("$baseUrl/fapi/v1/exchangeInfo")
-        val symbols = BinanceParsers.parseExchangeSymbols(body)
-        if (symbols.isEmpty()) throw IOException("No perpetual USDT symbols returned")
+        val symbols = BinanceParsers.parseExchangeSymbols(body, quoteAsset = quoteAsset)
+        if (symbols.isEmpty()) throw IOException("No perpetual $quoteAsset symbols returned")
         return symbols
     }
+
+    suspend fun fetchPerpetualSymbols(): List<MarketSymbol> = fetchActivePerpetuals("USDT")
 
     /** Native timeframe request to `/fapi/v1/klines`. */
     suspend fun fetchKlines(
@@ -494,6 +521,12 @@ class BinanceFuturesClient(
         val safeSym = symbol.trim().uppercase()
         val body = executeGet("$baseUrl/fapi/v1/ticker/24hr?symbol=$safeSym")
         return BinanceParsers.parseTicker24h(body, safeSym)
+    }
+
+    /** `/fapi/v1/ticker/24hr` without symbol filter — returns all tickers in one 40-weight call. */
+    suspend fun fetchAllTickers24h(): List<EngineTicker24h> {
+        val body = executeGet("$baseUrl/fapi/v1/ticker/24hr")
+        return BinanceParsers.parseAllTickers24h(body)
     }
 
     private suspend fun executeGet(url: String): String = withContext(Dispatchers.IO) {

@@ -1,5 +1,6 @@
 package com.siam.dmiatrl2.core.chart
 
+import kotlinx.coroutines.delay
 import okhttp3.Interceptor
 import okhttp3.Response
 import java.util.concurrent.atomic.AtomicInteger
@@ -117,6 +118,15 @@ class BinanceRateLimiter(
         val wait = requiredDelayMs()
         if (wait > 0L) {
             sleepMs(wait)
+        }
+    }
+
+    /** Coroutine-friendly cancellable rate-limit wait (used between multi-symbol sweep steps). */
+    suspend fun awaitPermitCancellable() {
+        while (true) {
+            val wait = requiredDelayMs()
+            if (wait <= 0L) return
+            delay(wait.coerceAtMost(MAX_SINGLE_WAIT_MS))
         }
     }
 

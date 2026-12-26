@@ -272,7 +272,9 @@ object TelemetryToRuleBuilder {
             enabled = false, // INVARIANT: Method 3 ALWAYS saves DISABLED by default
             direction = direction,
             authoringPath = AuthoringPath.TELEMETRY_SELECTION,
-            symbolScope = symbol.takeIf { it.isNotBlank() },
+            // Default to All Symbols (null) so rules seeded from one candle test cross-symbol immediately;
+            // the originating candle's symbol is preserved in provenance.
+            symbolScope = null,
             timeframeScope = timeframe,
             rootLogic = RuleLogicOp.AND,
             groups = groups,
@@ -302,7 +304,7 @@ object ResearchRuleEvaluator {
 
     fun evaluate(rule: ResearchRule, snapshot: TelemetrySnapshot, approxTolerancePct: Double = 0.05): EvaluationResult {
         if (!rule.enabled) return EvaluationResult(false, 0, 0, emptyList())
-        if (rule.symbolScope != null && !snapshot.symbol.equals(rule.symbolScope, ignoreCase = true)) {
+        if (!rule.symbolScope.isNullOrBlank() && !snapshot.symbol.equals(rule.symbolScope, ignoreCase = true)) {
             return EvaluationResult(false, 0, 0, emptyList())
         }
         if (rule.timeframeScope != null && !snapshot.timeframe.equals(rule.timeframeScope.apiValue, ignoreCase = true)) {

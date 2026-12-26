@@ -66,7 +66,9 @@ import com.siam.dmiatrl2.core.chart.ChartCrosshairMath
 import com.siam.dmiatrl2.core.chart.ChartSelection
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.chart.LiveStreamState
+import com.siam.dmiatrl2.core.chart.MarketSymbol
 import com.siam.dmiatrl2.core.harvester.SchedulerState
+import com.siam.dmiatrl2.core.market.MarketUniverseSelector
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import kotlinx.coroutines.delay
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
@@ -570,7 +572,11 @@ fun ChartScreen(
 
     if (showSymbolDialog) {
         SymbolPickerDialog(
-            symbols = state.symbols.map { it.symbol },
+            symbols = state.symbols,
+            quoteVolume24hBySymbol = state.quoteVolume24hBySymbol,
+            isRefreshing = state.isRefreshingUniverse,
+            universeFetchedAtMs = state.universeFetchedAtMs,
+            onRefresh = { viewModel.refreshUniverse() },
             onSelect = { sym ->
                 showSymbolDialog = false
                 viewModel.selectSymbol(sym)
@@ -743,40 +749,94 @@ private fun CompactPill(
 
 @Composable
 private fun SymbolPickerDialog(
-    symbols: List<String>,
+    symbols: List<MarketSymbol>,
+    quoteVolume24hBySymbol: Map<String, Double>,
+    isRefreshing: Boolean,
+    universeFetchedAtMs: Long?,
+    onRefresh: () -> Unit,
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var query by remember { mutableStateOf("") }
-    val filtered = remember(symbols, query) {
-        val q = query.trim().uppercase(Locale.US)
-        if (q.isEmpty()) symbols.take(60) else symbols.filter { it.contains(q) }.take(60)
+    val filtered = remember(symbols, query, quoteVolume24hBySymbol) {
+        MarketUniverseSelector.filterForPicker(symbols, query, quoteVolume24hBySymbol)
     }
     AlertDialog(
         containerColor = PanelDark,
         onDismissRequest = onDismiss,
-        title = { Text("Select Futures Symbol", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Select Futures Symbol (${symbols.size})",
+                        color = TextPri,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    val ageText = universeFetchedAtMs?.takeIf { it > 0L }?.let { ts ->
+                        val mins = ((System.currentTimeMillis() - ts) / 60_000L).coerceAtLeast(0L)
+                        if (mins < 60L) "Active USDT-M perps · updated ${mins}m ago"
+                        else "Active USDT-M perps · updated ${mins / 60L}h ago"
+                    } ?: "Seed list — tap Refresh for full universe"
+                    Text(ageText, color = TextSec, fontSize = 9.5.sp)
+                }
+                IconButton(onClick = onRefresh, enabled = !isRefreshing) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = "Refresh universe",
+                        tint = if (isRefreshing) WarnAmber else AccentCyan
+                    )
+                }
+            }
+        },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (isRefreshing) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                        color = AccentCyan,
+                        trackColor = BorderDark
+                    )
+                }
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    label = { Text("Search (e.g. BTC, ETH, SOL)") },
+                    label = { Text("Search ${symbols.size} perps (e.g. BTC, DOGE, SUI)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                LazyColumn(modifier = Modifier.height(260.dp)) {
-                    items(filtered, key = { it }) { sym ->
-                        Text(
-                            text = sym,
-                            color = TextPri,
-                            fontSize = 13.sp,
-                            fontFamily = FontFamily.Monospace,
+                Text(
+                    "Showing ${filtered.size} match(es)" +
+                        if (quoteVolume24hBySymbol.isNotEmpty()) " · sorted by 24h vol" else "",
+                    color = TextSec,
+                    fontSize = 9.5.sp
+                )
+                LazyColumn(modifier = Modifier.height(300.dp)) {
+                    items(filtered, key = { it.symbol }) { meta ->
+                        val volLabel = MarketUniverseSelector.formatCompactUsdVolume(quoteVolume24hBySymbol[meta.symbol])
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { onSelect(sym) }
-                                .padding(vertical = 8.dp, horizontal = 4.dp)
-                        )
+                                .clickable { onSelect(meta.symbol) }
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = meta.symbol,
+                                color = TextPri,
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (volLabel != null) {
+                                Text(
+                                    text = volLabel,
+                                    color = TextSec,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
                     }
                 }
             }

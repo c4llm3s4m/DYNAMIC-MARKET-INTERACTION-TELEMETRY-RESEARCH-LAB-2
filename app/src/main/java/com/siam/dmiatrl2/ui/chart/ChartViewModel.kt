@@ -38,6 +38,7 @@ import com.siam.dmiatrl2.core.engine.LocalTelemetryEvaluator
 import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
 import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
 import com.siam.dmiatrl2.core.engine.ValtMoveMode
+import com.siam.dmiatrl2.core.market.MarketUniverseSnapshot
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import kotlinx.coroutines.async
@@ -63,6 +64,9 @@ data class ChartUiState(
     val symbol: String = MarketSymbol.DEFAULT_SYMBOL,
     val activeMeta: MarketSymbol = MarketSymbol.SEED_SYMBOLS.first(),
     val symbols: List<MarketSymbol> = MarketSymbol.SEED_SYMBOLS,
+    val quoteVolume24hBySymbol: Map<String, Double> = emptyMap(),
+    val universeFetchedAtMs: Long? = null,
+    val isRefreshingUniverse: Boolean = false,
     val timeframe: ChartTimeframe = ChartTimeframe.M15,
     val window: MergedCandleWindow = MergedCandleWindow(),
     val isLoading: Boolean = false,
@@ -116,6 +120,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     var externalPersistedSnapshotProvider: (suspend (String, ChartTimeframe, Long) -> TelemetrySnapshot?)? = null
     /** Optional notification fired whenever the live WebSocket finalizes a closed bar (`x = true`). */
     var onLiveCandleClosed: ((String, ChartTimeframe, OhlcvCandle) -> Unit)? = null
+    /** Optional sync callback fired when the chart loads/refreshes the active perpetual universe. */
+    var onUniverseUpdated: ((MarketUniverseSnapshot) -> Unit)? = null
 
     private val wsManager = BinanceKlineWebSocketManager(
         scope = viewModelScope,
@@ -199,6 +205,54 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         loadMarket(_uiState.value.symbol, timeframe)
+    }
+
+    /** Jumps directly to a matching observation from Rule Studio's Evaluation Report. */
+    fun jumpToObservation(symbol: String, timeframe: ChartTimeframe, barOpenTimeMs: Long?) {
+        val clean = symbol.trim().uppercase()
+        if (clean.isEmpty()) return
+        val cur = _uiState.value
+        val meta = cur.symbols.firstOrNull { it.symbol == clean }
+            ?: MarketSymbol(clean, clean.removeSuffix("USDT"))
+        val sameMarket = cur.symbol == clean && cur.timeframe == timeframe
+        _uiState.update {
+            it.copy(
+                symbol = clean,
+                activeMeta = meta,
+                timeframe = timeframe,
+                selection = null,
+                crosshairOpenTimeMs = barOpenTimeMs,
+                crosshairPrice = null,
+                pendingRangeStart = null,
+                statusNotice = if (barOpenTimeMs != null) "Jumped to $clean ${timeframe.label} match" else "Opened $clean ${timeframe.label}",
+                localSnapshot = if (sameMarket) it.localSnapshot else null,
+                localEngineNote = if (sameMarket) it.localEngineNote else null,
+                matchedLocalSnapshot = if (sameMarket) it.matchedLocalSnapshot else null,
+                lastCapturedSnapshot = if (sameMarket) it.lastCapturedSnapshot else null,
+                returnToLatestToken = if (barOpenTimeMs == null) it.returnToLatestToken + 1 else it.returnToLatestToken
+            )
+        }
+        if (!sameMarket) {
+            loadMarket(clean, timeframe)
+        }
+    }
+
+    fun syncUniverseFromStudio(snapshot: MarketUniverseSnapshot) {
+        if (snapshot.symbols.isEmpty()) return
+        _uiState.update { state ->
+            val active = snapshot.symbols.firstOrNull { it.symbol == state.symbol } ?: state.activeMeta
+            state.copy(
+                symbols = snapshot.symbols,
+                activeMeta = active,
+                quoteVolume24hBySymbol = snapshot.quoteVolume24hBySymbol,
+                universeFetchedAtMs = snapshot.fetchedAtMs,
+                isRefreshingUniverse = false
+            )
+        }
+    }
+
+    fun refreshUniverse() {
+        loadSymbols(forceNetwork = true)
     }
 
     fun refresh() {
@@ -896,13 +950,56 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun loadSymbols() {
+    private fun loadSymbols(forceNetwork: Boolean = false) {
         viewModelScope.launch {
-            if (!isNetworkConnected()) return@launch
-            runCatching { api.fetchPerpetualSymbols() }.onSuccess { list ->
+            val cached = store.loadMarketUniverse("USDT")
+            if (cached != null && cached.symbols.isNotEmpty()) {
                 _uiState.update { state ->
-                    val active = list.firstOrNull { it.symbol == state.symbol } ?: state.activeMeta
-                    state.copy(symbols = list, activeMeta = active)
+                    val active = cached.symbols.firstOrNull { it.symbol == state.symbol } ?: state.activeMeta
+                    state.copy(
+                        symbols = cached.symbols,
+                        activeMeta = active,
+                        quoteVolume24hBySymbol = cached.quoteVolume24hBySymbol,
+                        universeFetchedAtMs = cached.fetchedAtMs
+                    )
+                }
+                onUniverseUpdated?.invoke(cached)
+            }
+            val nowMs = System.currentTimeMillis()
+            val needsFetch = forceNetwork || cached == null || cached.isStale(nowMs)
+            if (!needsFetch || !isNetworkConnected()) return@launch
+
+            _uiState.update { it.copy(isRefreshingUniverse = true) }
+            runCatching {
+                val list = api.fetchActivePerpetuals("USDT")
+                val vols = runCatching { api.fetchAllTickers24h() }
+                    .getOrDefault(emptyList())
+                    .associate { it.symbol.uppercase() to it.quoteVolume24h }
+                MarketUniverseSnapshot(
+                    quoteAsset = "USDT",
+                    symbols = list,
+                    fetchedAtMs = System.currentTimeMillis(),
+                    quoteVolume24hBySymbol = vols
+                )
+            }.onSuccess { snap ->
+                store.upsertMarketUniverse(snap)
+                _uiState.update { state ->
+                    val active = snap.symbols.firstOrNull { it.symbol == state.symbol } ?: state.activeMeta
+                    state.copy(
+                        symbols = snap.symbols,
+                        activeMeta = active,
+                        quoteVolume24hBySymbol = snap.quoteVolume24hBySymbol,
+                        universeFetchedAtMs = snap.fetchedAtMs,
+                        isRefreshingUniverse = false
+                    )
+                }
+                onUniverseUpdated?.invoke(snap)
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isRefreshingUniverse = false,
+                        statusNotice = if (forceNetwork) "Universe refresh failed: ${err.message}" else it.statusNotice
+                    )
                 }
             }
         }

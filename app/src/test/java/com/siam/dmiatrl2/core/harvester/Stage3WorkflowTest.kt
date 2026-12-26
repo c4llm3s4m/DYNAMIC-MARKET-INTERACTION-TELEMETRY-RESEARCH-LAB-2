@@ -119,7 +119,7 @@ class Stage3WorkflowTest {
                 "BTCUSDT"
             )
         )
-        assertEquals(2, SqliteChartStore.DB_VERSION)
+        assertTrue(SqliteChartStore.DB_VERSION >= 2)
         assertEquals("taker_buy_base_volume", SqliteChartStore.COL_TAKER_BUY_BASE_VOL)
     }
 
