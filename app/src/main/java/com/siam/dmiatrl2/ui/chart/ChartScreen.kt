@@ -574,22 +574,51 @@ fun ChartScreen(
                         "Scheduler: ${schedulerState.statusNote} · Watchlist: ${schedulerState.watchlist.size} symbol(s)",
                         color = TextSec, fontSize = 10.sp
                     )
+                    val inspectedSnap = viewModel.resolveInspectedTelemetrySnapshot(state.selection, state.matchedLocalSnapshot)
                     state.snapshotCheckNote?.let { note ->
                         Text(
                             text = note,
-                            color = if (state.matchedLocalSnapshot != null) BullGreen else WarnAmber,
+                            color = if (inspectedSnap != null) BullGreen else WarnAmber,
                             fontSize = 10.sp
                         )
                     }
                     if (state.isComputingLocal) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = BullGreen)
                     }
-                    state.localEngineNote?.let { note ->
-                        Text(note, color = TextSec, fontSize = 10.sp)
-                    }
-                    val localSnap = state.localSnapshot
-                    if (localSnap != null) {
-                        LocalTelemetrySummaryTable(local = localSnap)
+                    if (inspectedSnap != null) {
+                        val barTimeStr = if (inspectedSnap.barCloseTimeMs > 0L) {
+                            utcCompactFmt.format(Date(inspectedSnap.barCloseTimeMs))
+                        } else {
+                            "timestamp unavailable"
+                        }
+                        Text(
+                            "${inspectedSnap.provenance.label} · ${inspectedSnap.symbol} ${inspectedSnap.timeframe} · $barTimeStr",
+                            color = TextSec,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        LocalTelemetrySummaryTable(local = inspectedSnap)
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = BgDark,
+                            border = BorderStroke(1.dp, BorderDark),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text(
+                                    "Telemetry Unavailable (Chart-Only)",
+                                    color = WarnAmber,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "No exact matching telemetry snapshot is attached to this selection. Unrelated live/latest values are intentionally hidden.",
+                                    color = TextSec,
+                                    fontSize = 9.5.sp
+                                )
+                            }
+                        }
                     }
                     HorizontalDivider(color = BorderDark)
                     Text("OI Status (TSI): ${state.oiCoverage.status.label}", color = WarnAmber, fontSize = 11.sp)

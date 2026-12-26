@@ -551,12 +551,19 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun saveFromJsonEditor() {
-        val raw = _uiState.value.jsonDraftText
+        val state = _uiState.value
+        val raw = state.jsonDraftText
         val decoded = RuleJsonCodec.decode(raw).getOrElse { err ->
             _uiState.update { it.copy(validationErrors = listOf("JSON parse error: ${err.message}")) }
             return
         }
-        saveRuleInternal(decoded.copy(authoringPath = AuthoringPath.JSON_EDITOR))
+        val existing = state.rules.firstOrNull { it.id == decoded.id }
+        val preservedPath = resolveAuthoringPathOnSave(
+            decoded = decoded,
+            currentDraft = state.draftRule,
+            existingRule = existing
+        )
+        saveRuleInternal(decoded.copy(authoringPath = preservedPath))
     }
 
     fun saveCurrentDraft(forceDisabled: Boolean = false) {
@@ -568,7 +575,12 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update { it.copy(validationErrors = activeRawErrors.values.toList()) }
             return
         }
-        val toSave = if (forceDisabled) state.draftRule.copy(enabled = false) else state.draftRule
+        val existing = state.rules.firstOrNull { it.id == state.draftRule.id }
+        val preservedPath = existing?.authoringPath ?: state.draftRule.authoringPath
+        val toSave = state.draftRule.copy(
+            enabled = if (forceDisabled) false else state.draftRule.enabled,
+            authoringPath = preservedPath
+        )
         saveRuleInternal(toSave)
     }
 
@@ -772,4 +784,23 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         researchStore.close()
         super.onCleared()
     }
+}
+
+/**
+ * Preserves the original [AuthoringPath] when saving an edited rule or draft through
+ * another editor tab (e.g., editing a Method 3 `TELEMETRY_SELECTION` draft in JSON Editor
+ * or Visual Builder), while honoring the declared path on newly created rules.
+ */
+internal fun resolveAuthoringPathOnSave(
+    decoded: ResearchRule,
+    currentDraft: ResearchRule,
+    existingRule: ResearchRule?
+): AuthoringPath {
+    if (existingRule != null && existingRule.id == decoded.id) {
+        return existingRule.authoringPath
+    }
+    if (currentDraft.id == decoded.id) {
+        return currentDraft.authoringPath
+    }
+    return decoded.authoringPath
 }

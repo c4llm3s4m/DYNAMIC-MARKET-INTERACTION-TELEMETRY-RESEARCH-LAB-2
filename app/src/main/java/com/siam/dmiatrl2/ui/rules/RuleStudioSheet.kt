@@ -395,7 +395,7 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.LIVE_SNAPSHOTS) }) { Text("Run Live", fontSize = 10.sp, color = BullGreen) }
+                                        TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.LIVE_SNAPSHOTS) }) { Text("Run Local", fontSize = 10.sp, color = BullGreen) }
                                         TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.PERSISTED_HARVEST) }) { Text("Replay Harvest", fontSize = 10.sp, color = WarnAmber) }
                                         TextButton(onClick = { viewModel.editExistingRule(r, asJson = false) }) { Text("Edit Visual", fontSize = 10.sp, color = AccentCyan) }
                                         TextButton(onClick = { viewModel.editExistingRule(r, asJson = true) }) { Text("Edit JSON", fontSize = 10.sp, color = TextPri) }

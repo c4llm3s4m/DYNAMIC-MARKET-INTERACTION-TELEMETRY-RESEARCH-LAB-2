@@ -3,7 +3,7 @@ package com.siam.dmiatrl2.core.rules
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 
 enum class EvaluationSource(val label: String) {
-    LIVE_SNAPSHOTS("Live /snapshot"),
+    LIVE_SNAPSHOTS("Local Engine Snapshots"),
     PERSISTED_HARVEST("Persisted ML Harvest")
 }
 

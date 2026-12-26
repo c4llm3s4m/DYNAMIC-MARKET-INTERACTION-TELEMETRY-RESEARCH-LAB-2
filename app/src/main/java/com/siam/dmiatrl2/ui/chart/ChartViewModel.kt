@@ -287,20 +287,25 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         ).matchedSnapshot
     }
 
+    /**
+     * Resolves the exact telemetry snapshot displayed in the Inspect Telemetry dialog.
+     * Returns only [matchedLocalSnapshot] for candle/latest selections and `null` for
+     * anchor-only price lines or ranges — never substituting an unrelated live/latest snapshot.
+     */
+    fun resolveInspectedTelemetrySnapshot(
+        selection: ChartSelection?,
+        matchedLocalSnapshot: TelemetrySnapshot?
+    ): TelemetrySnapshot? = resolveInspectedSnapshot(selection, matchedLocalSnapshot)
+
     private fun updateSnapshotMatchNote() {
         val state = _uiState.value
-        val candle = when (val sel = state.selection) {
-            is ChartSelection.CandleSelection -> OhlcvCandle(
-                sel.openTimeMs, sel.closeTimeMs, sel.open, sel.high, sel.low, sel.close, sel.volume, sel.isClosed
-            )
-            else -> state.window.allAscending().lastOrNull()
-        }
-        val matched = candle?.let { resolveLocalSnapshotForSelection(it) }
-        val note = when {
-            candle == null -> "No chart candles loaded yet."
-            matched != null -> "Matched exact ${state.symbol} ${state.timeframe.label} DMIATRL2_LOCAL_ENGINE bar."
-            else -> "Selected bar is older than the latest local V5 snapshot — Capture Now will tag DMIATRL2_CHART_ONLY."
-        }
+        val (matched, note) = evaluateSelectionTelemetryMatch(
+            selection = state.selection,
+            symbol = state.symbol,
+            timeframe = state.timeframe,
+            latestCandle = state.window.allAscending().lastOrNull(),
+            matcher = ::resolveLocalSnapshotForSelection
+        )
         _uiState.update { it.copy(matchedLocalSnapshot = matched, snapshotCheckNote = note) }
     }
 
@@ -457,7 +462,10 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openTelemetryInspector() {
         updateSnapshotMatchNote()
-        computeLocalTelemetryForChart()
+        val state = _uiState.value
+        if (state.selection == null && state.matchedLocalSnapshot == null) {
+            computeLocalTelemetryForChart()
+        }
         _uiState.update { it.copy(showTelemetryDialog = true) }
     }
 
@@ -955,5 +963,57 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         gapFillJob?.cancel()
         store.close()
         super.onCleared()
+    }
+}
+
+/**
+ * Pure helper ensuring the Inspect Telemetry dialog displays only the exact matched snapshot
+ * for a candle/latest selection and `null` for anchor-only price lines or ranges.
+ */
+internal fun resolveInspectedSnapshot(
+    selection: ChartSelection?,
+    matchedLocalSnapshot: TelemetrySnapshot?
+): TelemetrySnapshot? = when (selection) {
+    is ChartSelection.PriceLevelSelection,
+    is ChartSelection.RangeSelection -> null
+    else -> matchedLocalSnapshot
+}
+
+/**
+ * Pure helper returning the consistent `(matchedSnapshot, honestNote)` pair for the
+ * chart selection inspector without ever substituting an unrelated latest snapshot.
+ */
+internal fun evaluateSelectionTelemetryMatch(
+    selection: ChartSelection?,
+    symbol: String,
+    timeframe: ChartTimeframe,
+    latestCandle: OhlcvCandle?,
+    matcher: (OhlcvCandle) -> TelemetrySnapshot?
+): Pair<TelemetrySnapshot?, String> = when (selection) {
+    is ChartSelection.PriceLevelSelection ->
+        null to "Price line is an anchor only — not a telemetry observation. No telemetry snapshot attached."
+    is ChartSelection.RangeSelection ->
+        null to "Range selection covers ${selection.barCount} bars — select a single candle to inspect exact telemetry."
+    is ChartSelection.CandleSelection -> {
+        val candle = OhlcvCandle(
+            selection.openTimeMs, selection.closeTimeMs, selection.open,
+            selection.high, selection.low, selection.close, selection.volume, selection.isClosed
+        )
+        val matched = matcher(candle)
+        val note = if (matched != null) {
+            "Matched exact $symbol ${timeframe.label} ${matched.provenance.name} bar (${matched.observationId})."
+        } else {
+            "No exact matching local V5 snapshot for this $symbol ${timeframe.label} bar — Capture Now will tag DMIATRL2_CHART_ONLY. Refusing to substitute an unrelated snapshot."
+        }
+        matched to note
+    }
+    null -> {
+        val matched = latestCandle?.let(matcher)
+        val note = when {
+            latestCandle == null -> "No chart candles loaded yet."
+            matched != null -> "Matched exact $symbol ${timeframe.label} ${matched.provenance.name} bar (${matched.observationId})."
+            else -> "No exact matching local V5 snapshot for the latest bar — Capture Now will tag DMIATRL2_CHART_ONLY."
+        }
+        matched to note
     }
 }
