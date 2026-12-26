@@ -88,6 +88,7 @@ data class RuleStudioUiState(
     val eventsFilter: ResearchFilterState = ResearchFilterState(),
     val outcomesFilter: ResearchFilterState = ResearchFilterState(),
     val scheduler: SchedulerState = SchedulerState(),
+    val recordingConfig: BoundedRecordingConfig = BoundedRecordingConfig(),
     val storageSummary: StorageUsageSummary = StorageUsageSummary(),
     val isBusy: Boolean = false,
     val notice: String? = null,
@@ -553,9 +554,46 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun toggleRuleEnabled(rule: ResearchRule) {
         viewModelScope.launch {
-            researchStore.saveRule(rule.copy(enabled = !rule.enabled))
+            researchStore.setRuleEnabled(rule.id, !rule.enabled)
             val all = researchStore.loadRules()
             _uiState.update { it.copy(rules = all) }
+        }
+    }
+
+    fun duplicateRule(rule: ResearchRule) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val copy = rule.copy(
+                id = "rule-${UUID.randomUUID().toString().take(8)}",
+                name = if (rule.name.endsWith(" (Copy)")) rule.name else "${rule.name} (Copy)",
+                revision = 1,
+                enabled = false, // Duplicates always start disabled until reviewed
+                createdAtMs = now,
+                updatedAtMs = now
+            )
+            val saved = researchStore.saveRule(copy)
+            val all = researchStore.loadRules()
+            _uiState.update {
+                it.copy(
+                    rules = all,
+                    notice = "Duplicated '${saved.name}' (DISABLED, rev.1)."
+                )
+            }
+        }
+    }
+
+    fun updateRecordingConfig(preTriggerPoints: Int, postTriggerPoints: Int, samplingIntervalSec: Int) {
+        val next = _uiState.value.recordingConfig.copy(
+            preTriggerPoints = preTriggerPoints.coerceIn(0, 30),
+            postTriggerPoints = postTriggerPoints.coerceIn(0, 30),
+            samplingIntervalMs = (samplingIntervalSec.coerceAtLeast(0).toLong()) * 1_000L
+        )
+        eventRecorder.updateConfig(next)
+        _uiState.update {
+            it.copy(
+                recordingConfig = next,
+                notice = "Recording config updated: PRE=${next.preTriggerPoints}, POST=${next.postTriggerPoints}, interval=${next.samplingIntervalMs / 1000L}s."
+            )
         }
     }
 
@@ -634,7 +672,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             if (snap != null) {
                 seedMethod3FromSnapshot(snap)
             } else {
-                _uiState.update { it.copy(notice = "No trajectory or snapshot available for ${outcome.symbol} ${outcome.timeframe.label} — pull /trajectories first.") }
+                _uiState.update { it.copy(notice = "No local trajectory or snapshot available for ${outcome.symbol} ${outcome.timeframe.label} — run Scan Once or wait for local recording.") }
             }
         }
     }
@@ -674,7 +712,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     ?: return@withContext -1
                 os.use { out ->
                     when (type) {
-                        AllowedExportType.TRAJECTORY_EXPORT -> RestrictedExporter.exportTrajectoriesCsv(_uiState.value.events, out)
+                        AllowedExportType.TRAJECTORY_EXPORT -> RestrictedExporter.exportTrajectoriesCsv(_uiState.value.events, out, _uiState.value.outcomes)
                         AllowedExportType.ML_HARVEST_EXPORT -> RestrictedExporter.exportMlHarvestSnapshotsCsv(_uiState.value.importedSnapshots, out)
                     }
                 }

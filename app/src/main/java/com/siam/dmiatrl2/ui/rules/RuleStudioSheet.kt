@@ -298,6 +298,10 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                RecordingConfigEditorRow(
+                    config = state.recordingConfig,
+                    onApply = viewModel::updateRecordingConfig
+                )
                 if (state.scheduler.latestSnapshots.isNotEmpty()) {
                     Row(
                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -395,6 +399,7 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                                         TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.PERSISTED_HARVEST) }) { Text("Replay Harvest", fontSize = 10.sp, color = WarnAmber) }
                                         TextButton(onClick = { viewModel.editExistingRule(r, asJson = false) }) { Text("Edit Visual", fontSize = 10.sp, color = AccentCyan) }
                                         TextButton(onClick = { viewModel.editExistingRule(r, asJson = true) }) { Text("Edit JSON", fontSize = 10.sp, color = TextPri) }
+                                        TextButton(onClick = { viewModel.duplicateRule(r) }) { Text("Duplicate", fontSize = 10.sp, color = BullGreen) }
                                         IconButton(onClick = { viewModel.deleteRule(r) }) {
                                             Icon(Icons.Default.Delete, contentDescription = "Delete", tint = BearRed)
                                         }
@@ -988,6 +993,77 @@ private fun DirectionAndScopeRow(
                 modifier = Modifier.clickable { onTimeframe(if (sel) null else candidate) }
             ) {
                 Text(candidate.label, color = if (sel) BullGreen else TextSec, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecordingConfigEditorRow(
+    config: com.siam.dmiatrl2.core.harvester.BoundedRecordingConfig,
+    onApply: (pre: Int, post: Int, intervalSec: Int) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    var preText by remember(config.preTriggerPoints) { mutableStateOf(config.preTriggerPoints.toString()) }
+    var postText by remember(config.postTriggerPoints) { mutableStateOf(config.postTriggerPoints.toString()) }
+    var intText by remember(config.samplingIntervalMs) { mutableStateOf((config.samplingIntervalMs / 1_000L).toString()) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                "Recording Config: PRE=${config.preTriggerPoints} · POST=${config.postTriggerPoints} · Δt=${config.samplingIntervalMs / 1_000L}s",
+                color = TextSec,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                if (expanded) "Hide" else "Edit",
+                color = AccentCyan,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        if (expanded) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = preText,
+                    onValueChange = { preText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("PRE", fontSize = 9.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = postText,
+                    onValueChange = { postText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("POST", fontSize = 9.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = intText,
+                    onValueChange = { intText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("Sec", fontSize = 9.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(onClick = {
+                    val pre = preText.toIntOrNull() ?: config.preTriggerPoints
+                    val post = postText.toIntOrNull() ?: config.postTriggerPoints
+                    val sec = intText.toIntOrNull() ?: (config.samplingIntervalMs / 1_000L).toInt()
+                    onApply(pre, post, sec)
+                    expanded = false
+                }) {
+                    Text("Apply", fontSize = 10.sp, color = BullGreen)
+                }
             }
         }
     }

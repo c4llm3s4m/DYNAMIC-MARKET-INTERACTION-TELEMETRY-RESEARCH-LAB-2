@@ -163,6 +163,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 localSnapshot = null,
                 localEngineNote = null,
                 matchedLocalSnapshot = null,
+                lastCapturedSnapshot = null,
                 returnToLatestToken = it.returnToLatestToken + 1
             )
         }
@@ -182,6 +183,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                 localSnapshot = null,
                 localEngineNote = null,
                 matchedLocalSnapshot = null,
+                lastCapturedSnapshot = null,
                 returnToLatestToken = it.returnToLatestToken + 1
             )
         }
@@ -300,6 +302,19 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
             else -> "Selected bar is older than the latest local V5 snapshot — Capture Now will tag DMIATRL2_CHART_ONLY."
         }
         _uiState.update { it.copy(matchedLocalSnapshot = matched, snapshotCheckNote = note) }
+    }
+
+    fun notifyNoExactSnapshotForSelection() {
+        val state = _uiState.value
+        val msg = when (state.selection) {
+            is ChartSelection.PriceLevelSelection ->
+                "Price line is an anchor only — select a candle with an exact local V5 snapshot to seed a rule."
+            is ChartSelection.RangeSelection ->
+                "Select a single candle with an exact local V5 snapshot to seed a rule."
+            else ->
+                "No exact matching local V5 snapshot for this ${state.symbol} ${state.timeframe.label} bar — refusing to substitute another bar."
+        }
+        _uiState.update { it.copy(statusNotice = msg) }
     }
 
     fun setToolMode(mode: ChartToolMode) {

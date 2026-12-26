@@ -200,7 +200,8 @@ fun ChartScreen(
                 color = AccentCyan.copy(alpha = 0.14f),
                 border = BorderStroke(1.dp, AccentCyan.copy(alpha = 0.45f)),
                 modifier = Modifier.clickable {
-                    onOpenRuleStudio(state.lastCapturedSnapshot, state.symbol, state.timeframe)
+                    // Do not leak a prior capture when opening Studio from the header
+                    onOpenRuleStudio(null, state.symbol, state.timeframe)
                 }
             ) {
                 Text(
@@ -526,11 +527,15 @@ fun ChartScreen(
                                     com.siam.dmiatrl2.core.chart.OhlcvCandle(
                                         sel.openTimeMs, sel.closeTimeMs, sel.open, sel.high, sel.low, sel.close, sel.volume, sel.isClosed
                                     )
-                                ) ?: state.lastCapturedSnapshot
+                                )
                             } else {
-                                state.lastCapturedSnapshot
+                                null
                             }
-                            onOpenRuleStudio(seed, state.symbol, state.timeframe)
+                            if (seed != null) {
+                                onOpenRuleStudio(seed, state.symbol, state.timeframe)
+                            } else {
+                                viewModel.notifyNoExactSnapshotForSelection()
+                            }
                         }) {
                             Text("Create Rule", fontSize = 11.sp, color = TextPri)
                         }

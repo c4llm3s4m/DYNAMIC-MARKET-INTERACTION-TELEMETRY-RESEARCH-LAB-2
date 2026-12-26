@@ -31,8 +31,19 @@ data class RecorderStepResult(
  *   and honest `missingFields` coverage.
  */
 class LocalRuleEventRecorder(
-    private val config: BoundedRecordingConfig = BoundedRecordingConfig()
+    @Volatile private var config: BoundedRecordingConfig = BoundedRecordingConfig()
 ) {
+    @Synchronized
+    fun currentConfig(): BoundedRecordingConfig = config
+
+    @Synchronized
+    fun updateConfig(next: BoundedRecordingConfig) {
+        config = next.copy(
+            preTriggerPoints = next.preTriggerPoints.coerceIn(0, 30),
+            postTriggerPoints = next.postTriggerPoints.coerceIn(0, 30),
+            samplingIntervalMs = next.samplingIntervalMs.coerceAtLeast(0L)
+        )
+    }
     private data class MarketKey(val symbol: String, val timeframe: String)
     private data class RuleKey(val symbol: String, val timeframe: String, val ruleId: String)
 
@@ -89,6 +100,8 @@ class LocalRuleEventRecorder(
             ) continue
             val lastTs = session.event.points.lastOrNull()?.timestampMs ?: 0L
             if (obsTs <= lastTs) continue
+            val minGap = session.event.samplingIntervalMs
+            if (minGap > 0L && (obsTs - lastTs) < minGap) continue
 
             val nextOffset = session.postCollected + 1
             val pt = snapshotToPoint(snapshot, stepOffset = nextOffset, role = TrajectoryRole.POST, tsMs = obsTs, price = price)
@@ -349,8 +362,11 @@ class LocalRuleEventRecorder(
 
 /**
  * Pure-Kotlin startup recovery helper converting leftover in-flight `COLLECTING` trajectories
- * and `PENDING` local outcomes from a prior process kill into `INTERRUPTED`, preserving all
- * genuine recorded `PRE`/`TRIGGER` points without fabricating missing `POST` bars.
+ * from a prior process kill into `INTERRUPTED`, preserving all genuine recorded `PRE`/`TRIGGER`
+ * points without fabricating missing `POST` bars.
+ *
+ * `PENDING` outcomes intentionally stay `PENDING` so forward return / MFE / MAE tracking
+ * resumes cleanly across restarts.
  */
 object StartupRecoveryHelper {
     fun recoverInterruptedEvents(events: List<RecordedObservationEvent>): List<RecordedObservationEvent> =
@@ -358,7 +374,6 @@ object StartupRecoveryHelper {
             .map { it.copy(recordingStatus = RecordingStatus.INTERRUPTED) }
 
     fun recoverInterruptedOutcomes(outcomes: List<TrackedOutcome>): List<TrackedOutcome> =
-        outcomes.filter { it.status == OutcomeStatus.PENDING }
-            .map { it.copy(status = OutcomeStatus.INTERRUPTED) }
+        emptyList()
 }
 

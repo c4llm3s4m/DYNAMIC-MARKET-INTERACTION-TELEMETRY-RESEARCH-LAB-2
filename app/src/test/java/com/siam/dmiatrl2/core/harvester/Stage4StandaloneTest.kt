@@ -65,9 +65,7 @@ class Stage4StandaloneTest {
         val resolvedOut = pendingOut.copy(outcomeId = "o-2", status = OutcomeStatus.RESOLVED)
 
         val recoveredOutcomes = StartupRecoveryHelper.recoverInterruptedOutcomes(listOf(pendingOut, resolvedOut))
-        assertEquals(1, recoveredOutcomes.size)
-        assertEquals("o-1", recoveredOutcomes[0].outcomeId)
-        assertEquals(OutcomeStatus.INTERRUPTED, recoveredOutcomes[0].status)
+        assertTrue("PENDING outcomes must stay PENDING across restarts", recoveredOutcomes.isEmpty())
     }
 
     @Test

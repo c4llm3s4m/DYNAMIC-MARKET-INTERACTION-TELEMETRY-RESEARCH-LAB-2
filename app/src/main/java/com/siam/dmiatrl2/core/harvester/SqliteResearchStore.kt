@@ -160,6 +160,30 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         out
     }
 
+    /** Updates only `enabled` state without bumping `revision` or polluting `rule_revisions`. */
+    suspend fun setRuleEnabled(ruleId: String, enabled: Boolean): ResearchRule? = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        val existingJson = db.rawQuery(
+            "SELECT rule_json FROM research_rules WHERE id = ?",
+            arrayOf(ruleId)
+        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@withContext null
+        val existing = RuleJsonCodec.decode(existingJson).getOrNull() ?: return@withContext null
+        val updated = existing.copy(enabled = enabled, updatedAtMs = System.currentTimeMillis())
+        db.insertWithOnConflict(
+            "research_rules", null,
+            ContentValues().apply {
+                put("id", updated.id)
+                put("revision", updated.revision)
+                put("enabled", if (updated.enabled) 1 else 0)
+                put("direction", updated.direction.name)
+                put("updated_at_ms", updated.updatedAtMs)
+                put("rule_json", RuleJsonCodec.encode(updated))
+            },
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+        updated
+    }
+
     suspend fun deleteRule(id: String) = withContext(Dispatchers.IO) {
         writableDatabase.delete("research_rules", "id = ?", arrayOf(id))
     }
@@ -317,8 +341,9 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
     }
 
     /**
-     * Startup recovery: marks any leftover `COLLECTING` trajectories and `PENDING` outcomes
-     * from a prior process kill as `INTERRUPTED` without altering existing `PRE`/`TRIGGER` points.
+     * Startup recovery: marks leftover `COLLECTING` trajectories from a prior process kill
+     * as `INTERRUPTED` without altering existing `PRE`/`TRIGGER` points.
+     * `PENDING` outcomes intentionally stay `PENDING` so forward tracking resumes across restarts.
      */
     suspend fun recoverInterruptedSessions(): Int = withContext(Dispatchers.IO) {
         val allEvents = loadEvents(limit = 500)
@@ -326,12 +351,7 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         if (recoveredEvents.isNotEmpty()) {
             upsertEvents(recoveredEvents)
         }
-        val allOutcomes = loadOutcomes(limit = 500)
-        val recoveredOutcomes = StartupRecoveryHelper.recoverInterruptedOutcomes(allOutcomes)
-        if (recoveredOutcomes.isNotEmpty()) {
-            upsertOutcomes(recoveredOutcomes)
-        }
-        recoveredEvents.size + recoveredOutcomes.size
+        recoveredEvents.size
     }
 
     fun dbSizeBytes(): Long {

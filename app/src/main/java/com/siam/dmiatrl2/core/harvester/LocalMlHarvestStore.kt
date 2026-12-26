@@ -1,5 +1,8 @@
 package com.siam.dmiatrl2.core.harvester
 
+import com.siam.dmiatrl2.core.rules.FieldValueType
+import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
+import com.siam.dmiatrl2.core.telemetry.StreamingMlHarvestImporter
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import java.io.File
 import java.text.SimpleDateFormat
@@ -20,6 +23,7 @@ data class StorageUsageSummary(
 
 sealed interface HarvestAppendResult {
     data class Written(val fileName: String, val utcDate: String) : HarvestAppendResult
+    data class SkippedDuplicate(val fileName: String, val utcDate: String, val barKey: String) : HarvestAppendResult
     data class BlockedLowSpace(val freeMb: Long, val requiredMb: Long) : HarvestAppendResult
 }
 
@@ -57,8 +61,10 @@ object StoragePolicyGuard {
 }
 
 /**
- * Local daily-UTC CSV archive writer compatible with schema v4 header validation
- * and bounded by [BoundedRecordingConfig] (`retentionDays` + `minFreeSpaceMb`).
+ * Local daily-UTC CSV archive writer using compact `dmiatrl2_harvest_v4_compact` schema,
+ * including all boolean flags from [TelemetryFieldCatalog], deduplicating by
+ * `(symbol, timeframe, barCloseTimeMs)` across repeated scans and restarts, and bounded by
+ * [BoundedRecordingConfig] (`retentionDays` + `minFreeSpaceMb`).
  *
  * Strictly zero Android imports so JVM tests can exercise real temp directories.
  */
@@ -76,17 +82,59 @@ class LocalMlHarvestStore(
         "CONFIRMED_STAGE", "BEAR_SUB_STAGE", "OI_REGIME", "OI_20B_REGIME",
         "FLOW_REGIME", "CONSENSUS", "INTENT", "TRADEABILITY_TIER"
     )
+    val boolKeys: List<String> = TelemetryFieldCatalog.ALL
+        .filter { it.type == FieldValueType.BOOLEAN }
+        .map { it.id }
+
     val headerCols = listOf(
         "observationId", "symbol", "timeframe", "barOpenTimeMs", "barCloseTimeMs",
         "capturedAtMs", "captureLagMs", "provenance", "availability", "schemaVersion"
-    ) + numKeys + enumKeys + listOf("missingFields")
+    ) + numKeys + enumKeys + boolKeys + listOf("missingFields")
+
+    private val seenKeysByFile = HashMap<String, MutableSet<String>>()
 
     companion object {
         const val ARCHIVE_SCHEMA_TAG = "dmiatrl2_harvest_v4_compact"
+
+        fun dedupKey(symbol: String, timeframe: String, barCloseTimeMs: Long): String =
+            "${symbol.trim().uppercase(Locale.US)}|${timeframe.trim().lowercase(Locale.US)}|$barCloseTimeMs"
     }
 
     private fun ensureDir() {
         if (!archiveDir.exists()) archiveDir.mkdirs()
+    }
+
+    /** Hydrates seen `(symbol, timeframe, barCloseTimeMs)` keys from an existing daily CSV by header name. */
+    private fun loadSeenKeysLocked(file: File): MutableSet<String> {
+        seenKeysByFile[file.name]?.let { return it }
+        val seen = HashSet<String>()
+        if (file.exists() && file.length() > 0L) {
+            runCatching {
+                file.bufferedReader(Charsets.UTF_8).use { reader ->
+                    val headerLine = reader.readLine()?.removePrefix("\uFEFF") ?: return@use
+                    val headers = StreamingMlHarvestImporter.parseCsvLine(headerLine).map { it.trim() }
+                    val symIdx = headers.indexOf("symbol")
+                    val tfIdx = headers.indexOf("timeframe")
+                    val closeIdx = headers.indexOf("barCloseTimeMs")
+                    if (symIdx >= 0 && tfIdx >= 0 && closeIdx >= 0) {
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            val raw = line ?: continue
+                            if (raw.isBlank()) continue
+                            val cols = StreamingMlHarvestImporter.parseCsvLine(raw)
+                            val sym = cols.getOrNull(symIdx)?.trim().orEmpty()
+                            val tf = cols.getOrNull(tfIdx)?.trim().orEmpty()
+                            val closeMs = cols.getOrNull(closeIdx)?.trim()?.toLongOrNull() ?: continue
+                            if (sym.isNotEmpty() && tf.isNotEmpty() && closeMs > 0L) {
+                                seen.add(dedupKey(sym, tf, closeMs))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        seenKeysByFile[file.name] = seen
+        return seen
     }
 
     @Synchronized
@@ -99,11 +147,19 @@ class LocalMlHarvestStore(
                 requiredMb = config.minFreeSpaceMb
             )
         }
+        val refCloseMs = snapshot.barCloseTimeMs.takeIf { it > 0L } ?: 0L
         val utcDate = StoragePolicyGuard.utcDateString(
-            snapshot.barCloseTimeMs.takeIf { it > 0L } ?: snapshot.capturedAtMs
+            if (refCloseMs > 0L) refCloseMs else snapshot.capturedAtMs
         )
         val fileName = "ml_harvest_$utcDate.csv"
         val file = File(archiveDir, fileName)
+        val seen = loadSeenKeysLocked(file)
+
+        val key = if (refCloseMs > 0L) dedupKey(snapshot.symbol, snapshot.timeframe, refCloseMs) else null
+        if (key != null && key in seen) {
+            return HarvestAppendResult.SkippedDuplicate(fileName = fileName, utcDate = utcDate, barKey = key)
+        }
+
         val writeHeader = !file.exists() || file.length() == 0L
         file.appendText(
             buildString {
@@ -116,13 +172,16 @@ class LocalMlHarvestStore(
                     snapshot.capturedAtMs.toString(), snapshot.captureLagMs.toString(),
                     snapshot.provenance.name, snapshot.availability.name, esc(snapshot.schemaVersion)
                 )
-                val nums = numKeys.map { snapshot.numericValues[it]?.toString().orEmpty() }
+                val nums = numKeys.map { snapshot.numericValues[it]?.takeIf { d -> d.isFinite() }?.toString().orEmpty() }
                 val enums = enumKeys.map { esc(snapshot.enumValues[it].orEmpty()) }
-                append((base + nums + enums + listOf(esc(snapshot.missingFields.joinToString(";")))).joinToString(","))
+                // Honest missing booleans: write "" when absent, never coerce null to false
+                val bools = boolKeys.map { k -> snapshot.booleanValues[k]?.toString().orEmpty() }
+                append((base + nums + enums + bools + listOf(esc(snapshot.missingFields.joinToString(";")))).joinToString(","))
                 append('\n')
             },
             Charsets.UTF_8
         )
+        if (key != null) seen.add(key)
         return HarvestAppendResult.Written(fileName = fileName, utcDate = utcDate)
     }
 
@@ -135,6 +194,7 @@ class LocalMlHarvestStore(
         for (f in archiveDir.listFiles().orEmpty()) {
             val fileDateMs = StoragePolicyGuard.parseArchiveDateMs(f.name) ?: continue
             if (fileDateMs < cutoffMs && f.delete()) {
+                seenKeysByFile.remove(f.name)
                 deleted++
             }
         }

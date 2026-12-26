@@ -344,14 +344,43 @@ object RestrictedExporter {
         AllowedExportType.ML_HARVEST_EXPORT
     )
 
-    fun exportTrajectoriesCsv(events: List<RecordedObservationEvent>, output: OutputStream): Int {
+    val TRAJECTORY_NUM_KEYS: List<String> = listOf(
+        "STRUCT", "TACT", "INV", "CROWD", "TRADE",
+        "OI_DELTA_PCT", "OI_20B_PCT", "SMPE_RATIO", "DELTA_PCT",
+        "EFFORT_RATIO", "VOL_SCALE", "RAW_INTENSITY", "MARK_INDEX_BASIS", "FUNDING_RATE"
+    )
+    val HARVEST_NUM_KEYS: List<String> = listOf("LIVE_PRICE") + TRAJECTORY_NUM_KEYS
+
+    val ALL_ENUM_KEYS: List<String> = listOf(
+        "CONFIRMED_STAGE", "BEAR_SUB_STAGE", "OI_REGIME", "OI_20B_REGIME",
+        "FLOW_REGIME", "CONSENSUS", "INTENT", "TRADEABILITY_TIER"
+    )
+
+    val ALL_BOOL_KEYS: List<String> = com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog.ALL
+        .filter { it.type == com.siam.dmiatrl2.core.rules.FieldValueType.BOOLEAN }
+        .map { it.id }
+
+    fun exportTrajectoriesCsv(
+        events: List<RecordedObservationEvent>,
+        output: OutputStream,
+        outcomes: List<TrackedOutcome> = emptyList()
+    ): Int {
         var rows = 0
+        val outcomeByEventId = outcomes.associateBy { it.eventId }
+        val header = listOf(
+            "eventId", "ruleId", "ruleName", "direction", "symbol", "timeframe",
+            "recordingStatus", "provenance", "stepOffset", "role", "timestampMs", "price"
+        ) + TRAJECTORY_NUM_KEYS + ALL_ENUM_KEYS + ALL_BOOL_KEYS + listOf(
+            "outcomeStatus", "rawReturnPct", "directionalReturnPct",
+            "mfePct", "maePct", "minutesToMfe", "minutesToMae", "missingFields"
+        )
         BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { w ->
-            w.write("eventId,ruleId,ruleName,direction,symbol,timeframe,recordingStatus,provenance,stepOffset,role,timestampMs,price,struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,deltaPct,effortRatio,confirmedStage,oiRegime,flowRegime,missingFields")
+            w.write(header.joinToString(","))
             w.newLine()
             for (ev in events) {
+                val out = outcomeByEventId[ev.eventId]
                 for (pt in ev.points.sortedBy { it.stepOffset }) {
-                    val line = listOf(
+                    val base = listOf(
                         esc(ev.eventId),
                         esc(ev.ruleId.orEmpty()),
                         esc(ev.ruleName.orEmpty()),
@@ -363,22 +392,24 @@ object RestrictedExporter {
                         pt.stepOffset.toString(),
                         pt.role.name,
                         pt.timestampMs.toString(),
-                        pt.price?.toString().orEmpty(),
-                        pt.numericValues["STRUCT"]?.toString().orEmpty(),
-                        pt.numericValues["TACT"]?.toString().orEmpty(),
-                        pt.numericValues["INV"]?.toString().orEmpty(),
-                        pt.numericValues["CROWD"]?.toString().orEmpty(),
-                        pt.numericValues["TRADE"]?.toString().orEmpty(),
-                        pt.numericValues["OI_DELTA_PCT"]?.toString().orEmpty(),
-                        pt.numericValues["OI_20B_PCT"]?.toString().orEmpty(),
-                        pt.numericValues["DELTA_PCT"]?.toString().orEmpty(),
-                        pt.numericValues["EFFORT_RATIO"]?.toString().orEmpty(),
-                        esc(pt.enumValues["CONFIRMED_STAGE"].orEmpty()),
-                        esc(pt.enumValues["OI_REGIME"].orEmpty()),
-                        esc(pt.enumValues["FLOW_REGIME"].orEmpty()),
+                        pt.price?.takeIf { it.isFinite() }?.toString().orEmpty()
+                    )
+                    val nums = TRAJECTORY_NUM_KEYS.map { k ->
+                        pt.numericValues[k]?.takeIf { it.isFinite() }?.toString().orEmpty()
+                    }
+                    val enums = ALL_ENUM_KEYS.map { k -> esc(pt.enumValues[k].orEmpty()) }
+                    val bools = ALL_BOOL_KEYS.map { k -> pt.booleanValues[k]?.toString().orEmpty() }
+                    val outCols = listOf(
+                        esc(out?.status?.name.orEmpty()),
+                        out?.rawReturnPct?.takeIf { it.isFinite() }?.toString().orEmpty(),
+                        out?.directionalReturnPct?.takeIf { it.isFinite() }?.toString().orEmpty(),
+                        out?.mfePct?.takeIf { it.isFinite() }?.toString().orEmpty(),
+                        out?.maePct?.takeIf { it.isFinite() }?.toString().orEmpty(),
+                        out?.minutesToMfe?.takeIf { it.isFinite() }?.toString().orEmpty(),
+                        out?.minutesToMae?.takeIf { it.isFinite() }?.toString().orEmpty(),
                         esc(pt.missingFields.joinToString(";"))
-                    ).joinToString(",")
-                    w.write(line)
+                    )
+                    w.write((base + nums + enums + bools + outCols).joinToString(","))
                     w.newLine()
                     rows++
                 }
@@ -390,10 +421,12 @@ object RestrictedExporter {
 
     fun exportMlHarvestSnapshotsCsv(snapshots: List<TelemetrySnapshot>, output: OutputStream): Int {
         var rows = 0
-        val numKeys = listOf("LIVE_PRICE", "STRUCT", "TACT", "INV", "CROWD", "TRADE", "OI_DELTA_PCT", "OI_20B_PCT", "SMPE_RATIO", "DELTA_PCT", "EFFORT_RATIO", "VOL_SCALE")
-        val enumKeys = listOf("CONFIRMED_STAGE", "OI_REGIME", "FLOW_REGIME", "CONSENSUS", "INTENT", "TRADEABILITY_TIER")
+        val header = listOf(
+            "observationId", "symbol", "timeframe", "barOpenTimeMs", "barCloseTimeMs",
+            "capturedAtMs", "captureLagMs", "provenance", "availability", "schemaVersion"
+        ) + HARVEST_NUM_KEYS + ALL_ENUM_KEYS + ALL_BOOL_KEYS + listOf("missingFields")
         BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { w ->
-            w.write((listOf("observationId", "symbol", "timeframe", "barOpenTimeMs", "barCloseTimeMs", "capturedAtMs", "captureLagMs", "provenance", "availability", "schemaVersion") + numKeys + enumKeys + listOf("missingFields")).joinToString(","))
+            w.write(header.joinToString(","))
             w.newLine()
             for (s in snapshots) {
                 val base = listOf(
@@ -402,9 +435,12 @@ object RestrictedExporter {
                     s.capturedAtMs.toString(), s.captureLagMs.toString(),
                     s.provenance.name, s.availability.name, esc(s.schemaVersion)
                 )
-                val nums = numKeys.map { s.numericValues[it]?.toString().orEmpty() }
-                val enums = enumKeys.map { esc(s.enumValues[it].orEmpty()) }
-                w.write((base + nums + enums + listOf(esc(s.missingFields.joinToString(";")))).joinToString(","))
+                val nums = HARVEST_NUM_KEYS.map { k ->
+                    s.numericValues[k]?.takeIf { it.isFinite() }?.toString().orEmpty()
+                }
+                val enums = ALL_ENUM_KEYS.map { k -> esc(s.enumValues[k].orEmpty()) }
+                val bools = ALL_BOOL_KEYS.map { k -> s.booleanValues[k]?.toString().orEmpty() }
+                w.write((base + nums + enums + bools + listOf(esc(s.missingFields.joinToString(";")))).joinToString(","))
                 w.newLine()
                 rows++
             }

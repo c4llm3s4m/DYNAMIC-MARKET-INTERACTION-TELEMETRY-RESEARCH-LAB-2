@@ -76,9 +76,10 @@ object RuleValidator {
                         else -> null
                     }
                 }
+                ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE ->
+                    "Operator ${c.op.name} on '${c.fieldId}' requires lookbackScans delta evaluation, which is not yet implemented."
                 ConditionOp.GT, ConditionOp.GTE, ConditionOp.LT, ConditionOp.LTE,
-                ConditionOp.EQ, ConditionOp.NEQ, ConditionOp.APPROX_EQ,
-                ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE -> {
+                ConditionOp.EQ, ConditionOp.NEQ, ConditionOp.APPROX_EQ -> {
                     val v = c.numericValue
                     if (v == null || !v.isFinite()) {
                         "Condition '${c.fieldId}' (${c.op.displaySymbol()}) requires a finite numericValue."
@@ -346,9 +347,10 @@ object ResearchRuleEvaluator {
                 if (!actual.isFinite()) return null
                 when (c.op) {
                     ConditionOp.GT -> c.numericValue?.let { actual > it }
-                    ConditionOp.GTE, ConditionOp.DELTA_GTE -> c.numericValue?.let { actual >= it }
+                    ConditionOp.GTE -> c.numericValue?.let { actual >= it }
                     ConditionOp.LT -> c.numericValue?.let { actual < it }
-                    ConditionOp.LTE, ConditionOp.DELTA_LTE -> c.numericValue?.let { actual <= it }
+                    ConditionOp.LTE -> c.numericValue?.let { actual <= it }
+                    ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE -> null // Never silently compare raw levels as deltas
                     ConditionOp.EQ -> c.numericValue?.let { abs(actual - it) <= 1e-9 }
                     ConditionOp.NEQ -> c.numericValue?.let { abs(actual - it) > 1e-9 }
                     ConditionOp.BETWEEN -> {
