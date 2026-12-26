@@ -423,7 +423,16 @@ object RestrictedExporter {
         return rows
     }
 
-    fun exportMlHarvestSnapshotsCsv(snapshots: List<TelemetrySnapshot>, output: OutputStream): Int {
+    fun exportMlHarvestSnapshotsCsv(snapshots: List<TelemetrySnapshot>, output: OutputStream): Int =
+        exportMlHarvestSnapshotsStreaming(output) { emit ->
+            for (s in snapshots) emit(s)
+        }
+
+    /** Streaming ML Harvest CSV exporter — writes rows directly as produced (no 200-row RAM cap). */
+    fun exportMlHarvestSnapshotsStreaming(
+        output: OutputStream,
+        producer: ((TelemetrySnapshot) -> Unit) -> Unit
+    ): Int {
         var rows = 0
         val header = listOf(
             "observationId", "symbol", "timeframe", "barOpenTimeMs", "barCloseTimeMs",
@@ -432,7 +441,7 @@ object RestrictedExporter {
         BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { w ->
             w.write(header.joinToString(","))
             w.newLine()
-            for (s in snapshots) {
+            producer { s ->
                 val base = listOf(
                     esc(s.observationId), esc(s.symbol), esc(s.timeframe),
                     s.barOpenTimeMs.toString(), s.barCloseTimeMs.toString(),

@@ -113,6 +113,7 @@ object RuleValidator {
         if (rule.name.isBlank()) errors.add("Rule name must not be blank.")
         if (rule.cooldownScans < 0) errors.add("cooldownScans must be >= 0.")
         if (rule.trackOutcomeMinutes <= 0) errors.add("trackOutcomeMinutes must be > 0.")
+        if (rule.minMatchPct !in 1..100) errors.add("minMatchPct must be between 1 and 100.")
 
         val enabledConditions = rule.groups.flatMap { it.conditions }.filter { it.enabled }
         if (enabledConditions.isEmpty()) {
@@ -211,17 +212,21 @@ object TelemetryToRuleBuilder {
         val groupedConditions = LinkedHashMap<TelemetryCategory, MutableList<RuleCondition>>()
 
         for (spec in TelemetryFieldCatalog.ALL) {
+            val defaultEnabled = spec.id !in TelemetryFieldCatalog.DEFAULT_DISABLED_IN_METHOD3
             val condition = when (spec.type) {
                 FieldValueType.NUMBER -> {
                     val v = numericValues[spec.id]
                     if (v != null && v.isFinite()) {
+                        val (lo, hi) = TelemetryFieldCatalog.defaultBandFor(spec.id, v)
                         RuleCondition(
                             id = "c-${spec.id.lowercase()}",
                             fieldId = spec.id,
                             fieldType = FieldValueType.NUMBER,
-                            op = ConditionOp.APPROX_EQ,
-                            enabled = true,
-                            numericValue = v
+                            op = ConditionOp.BETWEEN,
+                            enabled = defaultEnabled,
+                            numericValue = v,
+                            minValue = lo,
+                            maxValue = hi
                         )
                     } else null
                 }
@@ -233,7 +238,7 @@ object TelemetryToRuleBuilder {
                             fieldId = spec.id,
                             fieldType = FieldValueType.ENUM,
                             op = ConditionOp.EQ,
-                            enabled = true,
+                            enabled = defaultEnabled,
                             enumValue = v
                         )
                     } else null
@@ -246,7 +251,7 @@ object TelemetryToRuleBuilder {
                             fieldId = spec.id,
                             fieldType = FieldValueType.BOOLEAN,
                             op = ConditionOp.EQ,
-                            enabled = true,
+                            enabled = defaultEnabled,
                             booleanValue = v
                         )
                     } else null
@@ -277,6 +282,8 @@ object TelemetryToRuleBuilder {
             symbolScope = null,
             timeframeScope = timeframe,
             rootLogic = RuleLogicOp.AND,
+            matchMode = RuleMatchMode.EXACT,
+            minMatchPct = ResearchRule.DEFAULT_MIN_MATCH_PCT,
             groups = groups,
             provenance = RuleProvenance(
                 source = provenance,
@@ -299,19 +306,25 @@ object ResearchRuleEvaluator {
         val matched: Boolean,
         val evaluatedConditions: Int,
         val matchedConditions: Int,
-        val missingFields: List<String>
+        val missingFields: List<String>,
+        val matchMode: RuleMatchMode = RuleMatchMode.EXACT,
+        val matchPct: Double = 0.0,
+        val passedConditions: List<String> = emptyList(),
+        val failedConditions: List<String> = emptyList()
     )
 
     fun evaluate(rule: ResearchRule, snapshot: TelemetrySnapshot, approxTolerancePct: Double = 0.05): EvaluationResult {
-        if (!rule.enabled) return EvaluationResult(false, 0, 0, emptyList())
+        if (!rule.enabled) return EvaluationResult(false, 0, 0, emptyList(), matchMode = rule.matchMode)
         if (!rule.symbolScope.isNullOrBlank() && !snapshot.symbol.equals(rule.symbolScope, ignoreCase = true)) {
-            return EvaluationResult(false, 0, 0, emptyList())
+            return EvaluationResult(false, 0, 0, emptyList(), matchMode = rule.matchMode)
         }
         if (rule.timeframeScope != null && !snapshot.timeframe.equals(rule.timeframeScope.apiValue, ignoreCase = true)) {
-            return EvaluationResult(false, 0, 0, emptyList())
+            return EvaluationResult(false, 0, 0, emptyList(), matchMode = rule.matchMode)
         }
 
         val missing = ArrayList<String>()
+        val passedLabels = ArrayList<String>()
+        val failedLabels = ArrayList<String>()
         var evalCount = 0
         var matchCount = 0
         val groupResults = ArrayList<Boolean>()
@@ -326,7 +339,12 @@ object ResearchRuleEvaluator {
                     missing.add(c.fieldId)
                     false
                 } else {
-                    if (r) matchCount++
+                    if (r) {
+                        matchCount++
+                        passedLabels.add(describeCondition(c, snapshot, true))
+                    } else {
+                        failedLabels.add(describeCondition(c, snapshot, false))
+                    }
                     r
                 }
             }
@@ -335,11 +353,63 @@ object ResearchRuleEvaluator {
             )
         }
 
-        val matched = if (groupResults.isEmpty()) false
-        else if (rule.rootLogic == RuleLogicOp.AND) groupResults.all { it }
-        else groupResults.any { it }
+        // Missing fields ALWAYS remain in the denominator as NOT satisfied (never boost similarity %).
+        val pct = if (evalCount > 0) (matchCount * 100.0) / evalCount else 0.0
+        val matched = when (rule.matchMode) {
+            RuleMatchMode.EXACT -> {
+                if (groupResults.isEmpty()) false
+                else if (rule.rootLogic == RuleLogicOp.AND) groupResults.all { it }
+                else groupResults.any { it }
+            }
+            RuleMatchMode.SIMILARITY -> {
+                evalCount > 0 && pct >= rule.minMatchPct.coerceIn(1, 100)
+            }
+        }
 
-        return EvaluationResult(matched, evalCount, matchCount, missing.distinct())
+        return EvaluationResult(
+            matched = matched,
+            evaluatedConditions = evalCount,
+            matchedConditions = matchCount,
+            missingFields = missing.distinct(),
+            matchMode = rule.matchMode,
+            matchPct = pct,
+            passedConditions = passedLabels,
+            failedConditions = failedLabels
+        )
+    }
+
+    private fun describeCondition(c: RuleCondition, s: TelemetrySnapshot, passed: Boolean): String = when (c.fieldType) {
+        FieldValueType.NUMBER -> {
+            val actual = s.numericValues[c.fieldId]?.let { formatCompact(it) } ?: "null"
+            if (c.op == ConditionOp.BETWEEN) {
+                val lo = c.minValue?.let { formatCompact(it) } ?: "?"
+                val hi = c.maxValue?.let { formatCompact(it) } ?: "?"
+                "${c.fieldId}=$actual ${if (passed) "in" else "out"} [$lo,$hi]"
+            } else {
+                val tgt = c.numericValue?.let { formatCompact(it) } ?: "?"
+                "${c.fieldId}=$actual ${c.op.displaySymbol()} $tgt"
+            }
+        }
+        FieldValueType.ENUM -> {
+            val actual = s.enumValues[c.fieldId] ?: "null"
+            val tgt = if (c.op == ConditionOp.IN) c.enumValues.joinToString("|") else c.enumValue.orEmpty()
+            "${c.fieldId}=$actual ${c.op.displaySymbol()} $tgt"
+        }
+        FieldValueType.BOOLEAN -> {
+            val actual = s.booleanValues[c.fieldId]?.toString() ?: "null"
+            "${c.fieldId}=$actual ${c.op.displaySymbol()} ${c.booleanValue}"
+        }
+    }
+
+    private fun formatCompact(v: Double): String {
+        if (!v.isFinite()) return "?"
+        val av = abs(v)
+        return when {
+            av >= 100.0 -> String.format(java.util.Locale.US, "%.1f", v)
+            av >= 1.0 -> String.format(java.util.Locale.US, "%.2f", v)
+            av >= 0.01 -> String.format(java.util.Locale.US, "%.4f", v)
+            else -> formatPlainNumber(v)
+        }
     }
 
     private fun evalCondition(c: RuleCondition, s: TelemetrySnapshot, tolPct: Double): Boolean? {

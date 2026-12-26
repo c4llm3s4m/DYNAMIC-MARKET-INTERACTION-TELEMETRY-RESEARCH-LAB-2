@@ -101,6 +101,13 @@ fun TrajectoryTableDialog(
                         "Status: ${event.recordingStatus.label} · PRE ${ordered.count { it.role == TrajectoryRole.PRE }}/${event.targetPrePoints} · POST ${ordered.count { it.role == TrajectoryRole.POST }}/${event.targetPostPoints} · ${event.provenance.label}",
                         color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
                     )
+                    if (event.matchMode != null || event.matchedConditions.isNotEmpty() || event.failedConditions.isNotEmpty()) {
+                        val pctStr = event.matchPct?.let { String.format(Locale.US, " %.1f%%", it) }.orEmpty()
+                        Text(
+                            "Match: ${event.matchMode?.label ?: "EXACT"}$pctStr · pass ${event.matchedConditions.size} · fail ${event.failedConditions.size} · miss ${event.missingConditionFields.size}",
+                            color = AccentCyan, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace
+                        )
+                    }
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "Close trajectory", tint = TextSec)
@@ -128,9 +135,9 @@ fun TrajectoryTableDialog(
                             .padding(vertical = 6.dp, horizontal = 8.dp)
                     ) {
                         HeaderCell("Step", 44)
-                        HeaderCell("Phs", 38)
+                        HeaderCell("Phs", 60)
                         HeaderCell("Δs", 46)
-                        HeaderCell("Price", 76)
+                        HeaderCell("Price", 84)
                         HeaderCell("STR", 38)
                         HeaderCell("TAC", 38)
                         HeaderCell("INV", 38)
@@ -174,9 +181,9 @@ fun TrajectoryTableDialog(
                                     .padding(vertical = 7.dp, horizontal = 8.dp)
                             ) {
                                 DataCell(stepLbl, 44, roleColor, bold = true)
-                                DataCell(pt.role.name.take(3), 38, roleColor)
+                                DataCell(pt.role.label, 60, roleColor)
                                 DataCell("${if (deltaSec > 0) "+" else ""}${deltaSec}s", 46, TextSec)
-                                DataCell(pt.price?.let { String.format(Locale.US, "%.2f", it) } ?: "—", 76, TextPri)
+                                DataCell(formatAdaptivePrice(pt.price), 84, TextPri)
                                 DataCell(fmtInt(pt.numericValues["STRUCT"]), 38, TextPri)
                                 DataCell(fmtInt(pt.numericValues["TACT"]), 38, TextPri)
                                 DataCell(fmtInt(pt.numericValues["INV"]), 38, TextPri)
@@ -218,6 +225,18 @@ fun TrajectoryTableDialog(
                             Text(
                                 "Active Flags: ${trueBools.joinToString(", ")}",
                                 color = BullGreen, fontSize = 10.sp, fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        if (selPt.role == TrajectoryRole.TRIGGER && event.matchedConditions.isNotEmpty()) {
+                            Text(
+                                "Passed (${event.matchedConditions.size}): ${event.matchedConditions.take(6).joinToString("; ")}${if (event.matchedConditions.size > 6) "…" else ""}",
+                                color = BullGreen, fontSize = 9.sp, fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        if (selPt.role == TrajectoryRole.TRIGGER && event.failedConditions.isNotEmpty()) {
+                            Text(
+                                "Failed (${event.failedConditions.size}): ${event.failedConditions.take(4).joinToString("; ")}${if (event.failedConditions.size > 4) "…" else ""}",
+                                color = BearRed, fontSize = 9.sp, fontFamily = FontFamily.Monospace
                             )
                         }
                         if (selPt.missingFields.isNotEmpty()) {
@@ -292,3 +311,14 @@ private fun DataCell(text: String, widthDp: Int, color: Color, bold: Boolean = f
 private fun fmtInt(v: Double?): String = v?.let { it.toInt().toString() } ?: "—"
 private fun fmtPct(v: Double?): String = v?.let { String.format(Locale.US, "%+.2f", it) } ?: "—"
 private fun fmtDec(v: Double?): String = v?.let { String.format(Locale.US, "%.2f", it) } ?: "—"
+
+internal fun formatAdaptivePrice(price: Double?): String {
+    if (price == null || !price.isFinite() || price <= 0.0) return "—"
+    return when {
+        price >= 1_000.0 -> String.format(Locale.US, "%.1f", price)
+        price >= 100.0 -> String.format(Locale.US, "%.2f", price)
+        price >= 1.0 -> String.format(Locale.US, "%.4f", price)
+        price >= 0.01 -> String.format(Locale.US, "%.5f", price)
+        else -> String.format(Locale.US, "%.6f", price).trimEnd('0').trimEnd('.')
+    }
+}

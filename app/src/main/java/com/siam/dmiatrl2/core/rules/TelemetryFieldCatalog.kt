@@ -184,12 +184,76 @@ object TelemetryFieldCatalog {
 
     private val BY_ID: Map<String, TelemetryFieldSpec> = ALL.associateBy { it.id }
 
+    /**
+     * Fields kept visible in Method 3 drafts for optional opt-in, but unchecked by default:
+     * - `LIVE_PRICE` / `QUOTE_VOL_24H`: absolute scale locks incompatible with cross-symbol testing.
+     * - `BUY_SHARE_PCT` / `SELL_SHARE_PCT`: algebraic duplicates of `DELTA_PCT` (`50 ± Δ/2`).
+     */
+    val DEFAULT_DISABLED_IN_METHOD3: Set<String> = setOf(
+        "LIVE_PRICE",
+        "QUOTE_VOL_24H",
+        "BUY_SHARE_PCT",
+        "SELL_SHARE_PCT"
+    )
+
+    val QUIET_DEFAULT_ENUM_VALUES: Set<String> = setOf("NONE", "NEUTRAL")
+
     fun find(fieldId: String): TelemetryFieldSpec? = BY_ID[fieldId]
 
     fun byCategory(): Map<TelemetryCategory, List<TelemetryFieldSpec>> =
         TelemetryCategory.entries.associateWith { cat -> ALL.filter { it.category == cat } }
 
     fun isRuleCompatible(fieldId: String): Boolean = fieldId in BY_ID
+
+    /**
+     * True for low-information "quiet market" defaults (`boolean == false` or `NONE`/`NEUTRAL` enums)
+     * that ~80–100% of bars satisfy automatically — used by Method 3's one-tap Prune Quiet helper.
+     */
+    fun isQuietDefaultCondition(c: RuleCondition): Boolean = when (c.fieldType) {
+        FieldValueType.BOOLEAN -> c.booleanValue == false
+        FieldValueType.ENUM -> c.op == ConditionOp.EQ &&
+            c.enumValue?.trim()?.uppercase() in QUIET_DEFAULT_ENUM_VALUES
+        FieldValueType.NUMBER -> false
+    }
+
+    /**
+     * Unit-aware default `[min, max]` band for Method 3 numeric drafts.
+     * Prevents raw relative `±5%` from collapsing near-zero oscillators (e.g., `OI_DELTA_PCT = -0.34%`).
+     */
+    fun defaultBandFor(fieldId: String, value: Double): Pair<Double, Double> {
+        fun clampBand(delta: Double, loBound: Double? = null, hiBound: Double? = null): Pair<Double, Double> {
+            val lo = loBound?.let { (value - delta).coerceAtLeast(it) } ?: (value - delta)
+            val hi = hiBound?.let { (value + delta).coerceAtMost(it) } ?: (value + delta)
+            return if (lo <= hi) lo to hi else hi to lo
+        }
+        return when (fieldId) {
+            "STRUCT", "TACT", "INV", "CROWD", "TRADE", "BUY_SHARE_PCT", "SELL_SHARE_PCT" ->
+                clampBand(5.0, 0.0, 100.0)
+            "SR_RANGE_POS_50", "SR_RANGE_POS_20", "CLOSED_5M_SR_RANGE_POS_50", "BAR_ELAPSED_RATIO" ->
+                clampBand(0.10, 0.0, 1.0)
+            "PAZ_BLEND_AB" ->
+                clampBand(0.15, -1.0, 1.0)
+            "OI_DELTA_PCT", "CLOSED_5M_OI_DELTA_PCT", "RET_1_PCT", "LATEST_MOVE_PCT",
+            "SR_DIST_TO_LOW_20_PCT", "CLOSED_5M_SR_DIST_TO_LOW_20_PCT" ->
+                clampBand(0.25)
+            "OI_20B_PCT", "CLOSED_5M_OI_20B_PCT", "RANGE_WIDTH_20_PCT" ->
+                clampBand(0.50)
+            "DELTA_PCT", "CLOSED_DELTA_PCT" ->
+                clampBand(5.0, -100.0, 100.0)
+            "CHANGE_24H_PCT" ->
+                clampBand(2.0)
+            "MARK_INDEX_BASIS", "FUNDING_RATE" ->
+                clampBand(0.02)
+            "OI_DELTA_STREAK_SCANS" ->
+                clampBand(1.0)
+            "SMPE_RATIO", "EFFORT_RATIO", "EFFORT_PACE", "CLOSED_EFFORT_RATIO", "MAX_CLOSED_EFFORT_RATIO_20" ->
+                clampBand(maxOf(kotlin.math.abs(value) * 0.15, 0.15), 0.0, null)
+            "VOL_SCALE", "RAW_INTENSITY" ->
+                clampBand(maxOf(kotlin.math.abs(value) * 0.15, 0.05), 0.0, null)
+            else ->
+                clampBand(maxOf(kotlin.math.abs(value) * 0.05, 1e-6))
+        }
+    }
 
     fun allowedOperatorsFor(type: FieldValueType): List<ConditionOp> = when (type) {
         FieldValueType.NUMBER -> listOf(

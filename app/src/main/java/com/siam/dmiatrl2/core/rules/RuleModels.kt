@@ -27,6 +27,13 @@ enum class RuleLogicOp {
     OR
 }
 
+/** Explicit opt-in rule matching mode. Defaults to deterministic [EXACT]. */
+@Serializable
+enum class RuleMatchMode(val label: String) {
+    EXACT("EXACT"),
+    SIMILARITY("SIMILARITY")
+}
+
 @Serializable
 enum class FieldValueType {
     NUMBER,
@@ -104,6 +111,8 @@ data class ResearchRule(
     val cooldownScans: Int = 3,
     val trackOutcomeMinutes: Int = 60,
     val rootLogic: RuleLogicOp = RuleLogicOp.AND,
+    val matchMode: RuleMatchMode = RuleMatchMode.EXACT,
+    val minMatchPct: Int = DEFAULT_MIN_MATCH_PCT,
     val groups: List<RuleConditionGroup> = listOf(RuleConditionGroup()),
     val provenance: RuleProvenance? = null,
     val notes: String = "",
@@ -112,5 +121,7 @@ data class ResearchRule(
 ) {
     companion object {
         const val CURRENT_SCHEMA_VERSION = 1
+        const val DEFAULT_MIN_MATCH_PCT = 80
+        val SIMILARITY_PCT_PRESETS = listOf(60, 70, 75, 80, 90)
     }
 }

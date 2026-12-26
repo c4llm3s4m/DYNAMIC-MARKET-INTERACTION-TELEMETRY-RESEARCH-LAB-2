@@ -12,7 +12,11 @@ data class RuleEvaluationMatch(
     val snapshot: TelemetrySnapshot,
     val evaluatedConditions: Int,
     val matchedConditions: Int,
-    val missingFields: List<String>
+    val missingFields: List<String>,
+    val matchMode: RuleMatchMode = RuleMatchMode.EXACT,
+    val matchPct: Double = 100.0,
+    val passedConditions: List<String> = emptyList(),
+    val failedConditions: List<String> = emptyList()
 )
 
 data class RuleEvaluationRunReport(
@@ -32,7 +36,9 @@ data class RuleEvaluationRunReport(
     val symbolsScanned: Int = 0,
     val symbolsMatched: Int = 0,
     val symbolsSkippedMissing: Int = 0,
-    val symbolScopeLabel: String = "All Symbols"
+    val symbolScopeLabel: String = "All Symbols",
+    val matchMode: RuleMatchMode = RuleMatchMode.EXACT,
+    val minMatchPct: Int = ResearchRule.DEFAULT_MIN_MATCH_PCT
 )
 
 /**
@@ -41,9 +47,10 @@ data class RuleEvaluationRunReport(
  * Semantics:
  * - Evaluates the exact canonical [ResearchRule] regardless of authoring path (JSON / Visual / Method 3).
  * - Rules with empty/null `symbolScope` evaluate across the FULL active universe (no source-symbol restriction).
+ * - Respects explicit `matchMode` (`EXACT` vs opt-in `SIMILARITY >= minMatchPct%`).
  * - Temporarily treats the evaluated copy as active ONLY for this read-only replay pass
  *   (so disabled drafts can be tested without mutating or enabling the persisted rule!).
- * - Missing required condition fields NEVER coerce to `0.0` and are counted honestly.
+ * - Missing required condition fields NEVER coerce to `0.0` and ALWAYS stay in the denominator.
  * - Enforces `cooldownScans` chronologically per `(symbol, timeframe)` series.
  */
 object RuleEvaluationRunner {
@@ -105,7 +112,11 @@ object RuleEvaluationRunner {
                                     snapshot = snap,
                                     evaluatedConditions = res.evaluatedConditions,
                                     matchedConditions = res.matchedConditions,
-                                    missingFields = res.missingFields
+                                    missingFields = res.missingFields,
+                                    matchMode = res.matchMode,
+                                    matchPct = res.matchPct,
+                                    passedConditions = res.passedConditions,
+                                    failedConditions = res.failedConditions
                                 )
                             )
                         }
@@ -118,9 +129,10 @@ object RuleEvaluationRunner {
             }
         }
 
-        val sortedMatches = acceptedMatches.sortedByDescending {
-            it.snapshot.barCloseTimeMs.takeIf { ts -> ts > 0L } ?: it.snapshot.capturedAtMs
-        }
+        val sortedMatches = acceptedMatches.sortedWith(
+            compareByDescending<RuleEvaluationMatch> { it.matchPct }
+                .thenByDescending { it.snapshot.barCloseTimeMs.takeIf { ts -> ts > 0L } ?: it.snapshot.capturedAtMs }
+        )
         val matchedSymbolsSet = sortedMatches.mapTo(LinkedHashSet()) { it.snapshot.symbol.uppercase(Locale.US) }
         val symbolsSkippedOnlyMissing = symbolsWithMissingSet.count { it !in matchedSymbolsSet }
         val bySymbol = sortedMatches.groupingBy { it.snapshot.symbol }.eachCount()
@@ -147,7 +159,9 @@ object RuleEvaluationRunner {
             symbolsScanned = scannedSymbolsSet.size,
             symbolsMatched = matchedSymbolsSet.size,
             symbolsSkippedMissing = symbolsSkippedOnlyMissing,
-            symbolScopeLabel = scopeLabel
+            symbolScopeLabel = scopeLabel,
+            matchMode = rule.matchMode,
+            minMatchPct = rule.minMatchPct
         )
     }
 }

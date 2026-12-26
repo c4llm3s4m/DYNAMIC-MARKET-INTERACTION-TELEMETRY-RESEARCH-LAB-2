@@ -64,9 +64,11 @@ import com.siam.dmiatrl2.core.harvester.ResearchListFilters
 import com.siam.dmiatrl2.core.rules.ConditionOp
 import com.siam.dmiatrl2.core.rules.EvaluationSource
 import com.siam.dmiatrl2.core.rules.FieldValueType
+import com.siam.dmiatrl2.core.rules.ResearchRule
 import com.siam.dmiatrl2.core.rules.RuleDirection
 import com.siam.dmiatrl2.core.rules.RuleEvaluationRunReport
 import com.siam.dmiatrl2.core.rules.RuleLogicOp
+import com.siam.dmiatrl2.core.rules.RuleMatchMode
 import com.siam.dmiatrl2.core.rules.TelemetryCategory
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
 import com.siam.dmiatrl2.core.harvester.LocalMlHarvestStore
@@ -499,8 +501,9 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                                         DirectionBadge(r.direction)
                                         Switch(checked = r.enabled, onCheckedChange = { viewModel.toggleRuleEnabled(r) })
                                     }
+                                    val modeLbl = if (r.matchMode == RuleMatchMode.SIMILARITY) "SIM>=${r.minMatchPct}%" else "EXACT"
                                     Text(
-                                        "rev.${r.revision} · ${r.authoringPath.label} · TF=${r.timeframeScope?.label ?: "ANY"} · ${r.groups.sumOf { it.conditions.count { c -> c.enabled } }} conds" +
+                                        "rev.${r.revision} · $modeLbl · ${r.authoringPath.label} · TF=${r.timeframeScope?.label ?: "ANY"} · ${r.groups.sumOf { it.conditions.count { c -> c.enabled } }} conds" +
                                             (r.provenance?.relativeStepLabel?.let { " · from $it" } ?: ""),
                                         color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
                                     )
@@ -588,6 +591,12 @@ private fun VisualBuilderBody(state: RuleStudioUiState, viewModel: RuleStudioVie
             symbolScope = draft.symbolScope,
             sourceSymbol = draft.provenance?.symbol,
             onChange = { next -> viewModel.updateDraftRule { it.copy(symbolScope = next) } }
+        )
+        MatchModeSelectorRow(
+            matchMode = draft.matchMode,
+            minMatchPct = draft.minMatchPct,
+            onMode = { mode -> viewModel.updateDraftRule { it.copy(matchMode = mode) } },
+            onMinPct = { pct -> viewModel.updateDraftRule { it.copy(minMatchPct = pct) } }
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
@@ -720,24 +729,39 @@ private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudio
                 sourceSymbol = draft.provenance?.symbol,
                 onChange = { next -> viewModel.updateDraftRule { it.copy(symbolScope = next) } }
             )
-            OutlinedTextField(
-                value = query, onValueChange = { query = it },
-                label = { Text("Filter fields (keeps selections)") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+            MatchModeSelectorRow(
+                matchMode = draft.matchMode,
+                minMatchPct = draft.minMatchPct,
+                onMode = { mode -> viewModel.updateDraftRule { it.copy(matchMode = mode) } },
+                onMinPct = { pct -> viewModel.updateDraftRule { it.copy(minMatchPct = pct) } }
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = query, onValueChange = { query = it },
+                    label = { Text("Filter fields (keeps selections)") }, singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(onClick = { viewModel.pruneQuietDefaultConditions() }) {
+                    Text("Prune Quiet", fontSize = 10.sp, color = WarnAmber)
+                }
+            }
             val totalSelected = draft.groups.sumOf { g -> g.conditions.count { it.enabled } }
             val scopeNote = if (draft.symbolScope.isNullOrBlank()) "All Symbols (cross-symbol)" else "Only ${draft.symbolScope}"
+            val modeNote = if (draft.matchMode == RuleMatchMode.SIMILARITY) "SIM >= ${draft.minMatchPct}%" else "EXACT"
             Text(
-                "Selected conditions: $totalSelected · Scope: $scopeNote · Provenance: ${draft.provenance?.source?.label ?: "?"}${draft.provenance?.symbol?.let { " ($it)" } ?: ""}${draft.provenance?.relativeStepLabel?.let { " [$it]" } ?: ""}",
+                "Selected: $totalSelected · $modeNote · Scope: $scopeNote · Provenance: ${draft.provenance?.source?.label ?: "?"}${draft.provenance?.symbol?.let { " ($it)" } ?: ""}${draft.provenance?.relativeStepLabel?.let { " [$it]" } ?: ""}",
                 color = AccentCyan,
                 fontSize = 10.sp
             )
-            if (draft.symbolScope.isNullOrBlank() && !draft.provenance?.symbol.isNullOrBlank()) {
-                Text(
-                    "Note: Symbol scope defaults to All Symbols (empty) so this ${draft.provenance?.symbol} pattern can be tested cross-symbol immediately. Tap 'Only ${draft.provenance?.symbol}' above to restrict it.",
-                    color = WarnAmber,
-                    fontSize = 9.sp
-                )
-            }
+            Text(
+                "Note: LIVE_PRICE, QUOTE_VOL_24H & BUY/SELL_SHARE_PCT start unchecked for cross-symbol testing. Numeric bands use unit-aware BETWEEN ranges.",
+                color = WarnAmber,
+                fontSize = 9.sp
+            )
 
             val q = query.trim().lowercase(Locale.US)
             draft.groups.forEach { grp ->
@@ -968,7 +992,8 @@ private fun EvaluationReportDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Evaluation Report: ${report.ruleName}", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    Text("rev.${report.ruleRevision} · ${report.source.label} · ${report.ruleDirection.label} · Scope: ${report.symbolScopeLabel}", color = AccentCyan, fontSize = 10.sp)
+                    val repMode = if (report.matchMode == RuleMatchMode.SIMILARITY) "SIM>=${report.minMatchPct}%" else "EXACT"
+                    Text("rev.${report.ruleRevision} · $repMode · ${report.source.label} · ${report.ruleDirection.label} · Scope: ${report.symbolScopeLabel}", color = AccentCyan, fontSize = 10.sp)
                 }
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close report", tint = TextSec) }
             }
@@ -1036,18 +1061,27 @@ private fun EvaluationReportDialog(
                                     onJumpToChart(m.snapshot.symbol, m.snapshot.timeframe, m.snapshot.barOpenTimeMs)
                                 }
                             ) {
-                                Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("${m.snapshot.symbol} · ${m.snapshot.timeframe}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                        Text("${m.matchedConditions}/${m.evaluatedConditions} conds · ${m.snapshot.provenance.label}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text("${m.snapshot.symbol} · ${m.snapshot.timeframe}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            val pctStr = String.format(Locale.US, "%.1f%%", m.matchPct)
+                                            Text("${m.matchedConditions}/${m.evaluatedConditions} ($pctStr) · ${m.snapshot.provenance.label}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                        }
+                                        OutlinedButton(onClick = {
+                                            onJumpToChart(m.snapshot.symbol, m.snapshot.timeframe, m.snapshot.barOpenTimeMs)
+                                        }) {
+                                            Text("Chart", fontSize = 10.sp, color = BullGreen)
+                                        }
+                                        OutlinedButton(onClick = { onSeedMethod3(m.snapshot) }) {
+                                            Text("Draft", fontSize = 10.sp, color = AccentCyan)
+                                        }
                                     }
-                                    OutlinedButton(onClick = {
-                                        onJumpToChart(m.snapshot.symbol, m.snapshot.timeframe, m.snapshot.barOpenTimeMs)
-                                    }) {
-                                        Text("Chart", fontSize = 10.sp, color = BullGreen)
-                                    }
-                                    OutlinedButton(onClick = { onSeedMethod3(m.snapshot) }) {
-                                        Text("Draft", fontSize = 10.sp, color = AccentCyan)
+                                    if (m.failedConditions.isNotEmpty()) {
+                                        Text(
+                                            "Failed: ${m.failedConditions.take(4).joinToString("; ")}${if (m.failedConditions.size > 4) "…" else ""}",
+                                            color = WarnAmber, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace
+                                        )
                                     }
                                 }
                             }
@@ -1079,7 +1113,7 @@ private fun MlHarvestTabContent(
                     "Offline .csv/.zip import validates headers by name and tags SCANNER_IMPORTED_ARCHIVE.",
                     color = TextSec, fontSize = 10.sp
                 )
-                Text("Local & imported snapshots in DB: ${state.importedSnapshots.size}", color = BullGreen, fontSize = 11.sp)
+                Text("Local & imported snapshots in DB: ${state.totalSnapshotCount}", color = BullGreen, fontSize = 11.sp)
             }
         }
 
@@ -1295,6 +1329,58 @@ private fun SymbolScopeToggleRow(
                     fontSize = 9.5.sp,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatchModeSelectorRow(
+    matchMode: RuleMatchMode,
+    minMatchPct: Int,
+    onMode: (RuleMatchMode) -> Unit,
+    onMinPct: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("Match:", color = TextSec, fontSize = 9.5.sp)
+        RuleMatchMode.entries.forEach { mode ->
+            val sel = matchMode == mode
+            val col = if (mode == RuleMatchMode.SIMILARITY) WarnAmber else AccentCyan
+            Surface(
+                shape = RoundedCornerShape(5.dp),
+                color = if (sel) col.copy(alpha = 0.2f) else BgDark,
+                border = BorderStroke(1.dp, if (sel) col else BorderDark),
+                modifier = Modifier.clickable { onMode(mode) }
+            ) {
+                Text(
+                    mode.label,
+                    color = if (sel) col else TextSec,
+                    fontSize = 9.5.sp,
+                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+        }
+        if (matchMode == RuleMatchMode.SIMILARITY) {
+            ResearchRule.SIMILARITY_PCT_PRESETS.forEach { pct ->
+                val sel = minMatchPct == pct
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = if (sel) BullGreen.copy(alpha = 0.2f) else BgDark,
+                    border = BorderStroke(1.dp, if (sel) BullGreen else BorderDark),
+                    modifier = Modifier.clickable { onMinPct(pct) }
+                ) {
+                    Text(
+                        "≥$pct%",
+                        color = if (sel) BullGreen else TextSec,
+                        fontSize = 9.5.sp,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                    )
+                }
             }
         }
     }

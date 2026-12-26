@@ -76,6 +76,7 @@ data class RuleStudioUiState(
     val outcomes: List<TrackedOutcome> = emptyList(),
     val liveSnapshots: List<TelemetrySnapshot> = emptyList(),
     val importedSnapshots: List<TelemetrySnapshot> = emptyList(),
+    val totalSnapshotCount: Int = 0,
     val draftRule: ResearchRule = ResearchRule(
         id = "rule-${UUID.randomUUID().toString().take(8)}",
         name = "New Research Rule",
@@ -145,6 +146,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             val events = researchStore.loadEvents(limit = 500)
             val outcomes = researchStore.loadOutcomes(limit = 500)
             val snaps = researchStore.loadSnapshots()
+            val totalSnaps = researchStore.countSnapshots()
             var restoredConfig = _uiState.value.recordingConfig
             researchStore.loadEngineState()?.let { persisted ->
                 hysteresisTracker.restoreStates(persisted.hysteresis)
@@ -187,6 +189,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     events = events,
                     outcomes = refreshedOutcomes,
                     importedSnapshots = snaps,
+                    totalSnapshotCount = totalSnaps,
                     recordingConfig = restoredConfig,
                     storageSummary = storage,
                     notice = when {
@@ -287,11 +290,13 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             mergeOutcomes(researchStore.loadOutcomes(), _uiState.value.outcomes)
         } else _uiState.value.outcomes
         val snaps = if (!deferUiReload) researchStore.loadSnapshots() else _uiState.value.importedSnapshots
+        val totalSnaps = researchStore.countSnapshots()
         _uiState.update {
             it.copy(
                 events = events,
                 outcomes = outcomes,
                 importedSnapshots = snaps,
+                totalSnapshotCount = totalSnaps,
                 storageSummary = storage,
                 notice = when {
                     appendRes is HarvestAppendResult.BlockedLowSpace ->
@@ -311,12 +316,14 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         val events = researchStore.loadEvents(limit = 500)
         val outcomes = mergeOutcomes(researchStore.loadOutcomes(limit = 500), _uiState.value.outcomes)
         val snaps = researchStore.loadSnapshots()
+        val totalSnaps = researchStore.countSnapshots()
         val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
         _uiState.update {
             it.copy(
                 events = events,
                 outcomes = outcomes,
                 importedSnapshots = snaps,
+                totalSnapshotCount = totalSnaps,
                 storageSummary = storage
             )
         }
@@ -354,6 +361,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             val events = researchStore.loadEvents()
             val outcomes = researchStore.loadOutcomes()
             val snaps = researchStore.loadSnapshots()
+            val totalSnaps = researchStore.countSnapshots()
             val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
             _uiState.update {
                 it.copy(
@@ -361,6 +369,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     events = events,
                     outcomes = outcomes,
                     importedSnapshots = snaps,
+                    totalSnapshotCount = totalSnaps,
                     storageSummary = storage,
                     notice = "Pruned $deletedFiles archive(s) & $deletedRows DB row(s) older than ${recordingConfig.retentionDays}d."
                 )
@@ -534,6 +543,29 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
 
     fun removeGroup(groupId: String) {
         updateDraftRule { rule -> rule.copy(groups = rule.groups.filterNot { it.id == groupId }) }
+    }
+
+    /** One-tap helper clearing low-information defaults (`bool == false` or `NONE`/`NEUTRAL` enums). */
+    fun pruneQuietDefaultConditions() {
+        var pruned = 0
+        _uiState.update { state ->
+            val updated = state.draftRule.copy(
+                groups = state.draftRule.groups.map { g ->
+                    g.copy(conditions = g.conditions.map { c ->
+                        if (c.enabled && TelemetryFieldCatalog.isQuietDefaultCondition(c)) {
+                            pruned++
+                            c.copy(enabled = false)
+                        } else c
+                    })
+                }
+            )
+            state.copy(
+                draftRule = updated,
+                validationErrors = emptyList(),
+                notice = if (pruned > 0) "Unchecked $pruned quiet default flag(s) (false / NONE / NEUTRAL)."
+                else "No active quiet default flags to uncheck."
+            )
+        }
     }
 
     fun toggleCondition(groupId: String, conditionId: String) {
@@ -766,7 +798,10 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             val state = _uiState.value
             val snaps = when (source) {
                 EvaluationSource.LIVE_SNAPSHOTS -> state.liveSnapshots
-                EvaluationSource.PERSISTED_HARVEST -> state.importedSnapshots.ifEmpty { researchStore.loadSnapshots(1_000) }
+                EvaluationSource.PERSISTED_HARVEST -> researchStore.loadAllSnapshotsForReplay(
+                    symbol = rule.symbolScope,
+                    timeframe = rule.timeframeScope?.apiValue
+                )
             }
             val report = withContext(Dispatchers.Default) {
                 RuleEvaluationRunner.evaluateSnapshots(rule, snaps, source)
@@ -829,10 +864,13 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
             }
+            val snaps = researchStore.loadSnapshots()
+            val totalSnaps = researchStore.countSnapshots()
             _uiState.update {
                 it.copy(
                     isBusy = false,
-                    importedSnapshots = researchStore.loadSnapshots(),
+                    importedSnapshots = snaps,
+                    totalSnapshotCount = totalSnaps,
                     notice = when {
                         summary == null -> "Unable to open selected file."
                         summary.error != null -> "Import failed: ${summary.error}"
@@ -853,7 +891,9 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 os.use { out ->
                     when (type) {
                         AllowedExportType.TRAJECTORY_EXPORT -> RestrictedExporter.exportTrajectoriesCsv(_uiState.value.events, out, _uiState.value.outcomes)
-                        AllowedExportType.ML_HARVEST_EXPORT -> RestrictedExporter.exportMlHarvestSnapshotsCsv(_uiState.value.importedSnapshots, out)
+                        AllowedExportType.ML_HARVEST_EXPORT -> RestrictedExporter.exportMlHarvestSnapshotsStreaming(out) { emit ->
+                            researchStore.streamAllSnapshots(consumer = emit)
+                        }
                     }
                 }
             }

@@ -388,7 +388,12 @@ class LocalRuleEventRecorder(
                     samplingIntervalMs = effectiveCfg.samplingIntervalMs,
                     outcomeHorizonMinutes = horizonMins,
                     points = allPoints,
-                    missingFields = snapshot.missingFields
+                    missingFields = snapshot.missingFields,
+                    matchMode = eval.matchMode,
+                    matchPct = eval.matchPct,
+                    matchedConditions = eval.passedConditions,
+                    failedConditions = eval.failedConditions,
+                    missingConditionFields = eval.missingFields
                 )
                 knownEventIds.add(eventId)
                 updatedEvents.add(event)

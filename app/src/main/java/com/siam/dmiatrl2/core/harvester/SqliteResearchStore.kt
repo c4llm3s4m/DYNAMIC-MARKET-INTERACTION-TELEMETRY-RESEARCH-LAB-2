@@ -350,6 +350,80 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         out
     }
 
+    /** True total row count inside `imported_snapshots` (never capped at UI preview slice). */
+    suspend fun countSnapshots(): Int = withContext(Dispatchers.IO) {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM imported_snapshots", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    /**
+     * Loads ALL matching snapshots for Replay Harvest with optional SQL symbol/timeframe pre-filtering
+     * (fixes the 200-row UI slice cap observed on large 9,000+ row archives).
+     */
+    suspend fun loadAllSnapshotsForReplay(
+        symbol: String? = null,
+        timeframe: String? = null,
+        maxRows: Int = 50_000
+    ): List<TelemetrySnapshot> = withContext(Dispatchers.IO) {
+        val clauses = ArrayList<String>()
+        val args = ArrayList<String>()
+        val symClean = symbol?.trim()?.takeIf { it.isNotEmpty() }
+        val tfClean = timeframe?.trim()?.takeIf { it.isNotEmpty() }
+        if (symClean != null) {
+            clauses.add("UPPER(symbol) = UPPER(?)")
+            args.add(symClean)
+        }
+        if (tfClean != null) {
+            clauses.add("LOWER(timeframe) = LOWER(?)")
+            args.add(tfClean)
+        }
+        val where = if (clauses.isEmpty()) "" else "WHERE ${clauses.joinToString(" AND ")}"
+        args.add(maxRows.coerceAtLeast(1).toString())
+        val out = ArrayList<TelemetrySnapshot>()
+        readableDatabase.rawQuery(
+            "SELECT snapshot_json FROM imported_snapshots $where ORDER BY bar_close_ms DESC LIMIT ?",
+            args.toTypedArray()
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    json.decodeFromString(TelemetrySnapshot.serializer(), c.getString(0))
+                }.getOrNull()?.let(out::add)
+            }
+        }
+        out
+    }
+
+    /**
+     * Streams EVERY row in `imported_snapshots` in bounded pages (zero 200-row cap, bounded RAM)
+     * for full ML Harvest CSV exports.
+     */
+    fun streamAllSnapshots(batchSize: Int = 500, consumer: (TelemetrySnapshot) -> Unit): Int {
+        val safeBatch = batchSize.coerceIn(50, 2_000)
+        var offset = 0
+        var processed = 0
+        val db = readableDatabase
+        while (true) {
+            var batchRows = 0
+            db.rawQuery(
+                "SELECT snapshot_json FROM imported_snapshots ORDER BY bar_close_ms DESC, observation_id ASC LIMIT ? OFFSET ?",
+                arrayOf(safeBatch.toString(), offset.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    batchRows++
+                    val snap = runCatching {
+                        json.decodeFromString(TelemetrySnapshot.serializer(), c.getString(0))
+                    }.getOrNull() ?: continue
+                    consumer(snap)
+                    processed++
+                }
+            }
+            if (batchRows < safeBatch) break
+            offset += batchRows
+        }
+        return processed
+    }
+
     /**
      * Looks up an exact persisted snapshot for `(symbol, timeframe, barCloseMs)` within
      * [toleranceMs], preferring `DMIATRL2_LOCAL_ENGINE` over reconstructed or archive rows.
