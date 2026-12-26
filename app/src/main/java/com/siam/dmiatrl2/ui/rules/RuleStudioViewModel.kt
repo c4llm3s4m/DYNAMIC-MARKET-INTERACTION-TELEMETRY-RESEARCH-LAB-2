@@ -131,15 +131,37 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
         viewModelScope.launch {
+            val nowMs = System.currentTimeMillis()
             val recoveredCount = researchStore.recoverInterruptedSessions()
             val rules = researchStore.loadRules()
-            val events = researchStore.loadEvents()
-            val outcomes = researchStore.loadOutcomes()
+            val events = researchStore.loadEvents(limit = 500)
+            val outcomes = researchStore.loadOutcomes(limit = 500)
             val snaps = researchStore.loadSnapshots()
+            var restoredConfig = _uiState.value.recordingConfig
             researchStore.loadEngineState()?.let { persisted ->
                 hysteresisTracker.restoreStates(persisted.hysteresis)
                 historyBuffer.restoreOiStreaks(persisted.oiStreaks)
+                eventRecorder.restoreState(
+                    barCloseByKey = persisted.lastEvaluatedBarClose,
+                    cooldownByKey = persisted.cooldownRemaining,
+                    existingEventIds = events.map { it.eventId }
+                )
+                persisted.recordingConfigJson?.let { rawCfg ->
+                    runCatching {
+                        kotlinx.serialization.json.Json.decodeFromString(BoundedRecordingConfig.serializer(), rawCfg)
+                    }.getOrNull()?.let { cfg ->
+                        restoredConfig = cfg
+                        eventRecorder.updateConfig(cfg)
+                    }
+                }
+            } ?: run {
+                eventRecorder.restoreState(emptyMap(), emptyMap(), events.map { it.eventId })
             }
+            val changedOutcomes = eventRecorder.restorePendingOutcomes(outcomes, nowMs)
+            if (changedOutcomes.isNotEmpty()) {
+                researchStore.upsertOutcomes(changedOutcomes)
+            }
+            val refreshedOutcomes = if (changedOutcomes.isNotEmpty()) researchStore.loadOutcomes() else outcomes
             val storage = withContext(Dispatchers.IO) {
                 mlHarvestStore.storageSummary(researchStore.dbSizeBytes())
             }
@@ -147,10 +169,15 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 it.copy(
                     rules = rules,
                     events = events,
-                    outcomes = outcomes,
+                    outcomes = refreshedOutcomes,
                     importedSnapshots = snaps,
+                    recordingConfig = restoredConfig,
                     storageSummary = storage,
-                    notice = if (recoveredCount > 0) "Marked $recoveredCount interrupted session(s) from prior run." else it.notice
+                    notice = when {
+                        recoveredCount > 0 -> "Marked $recoveredCount interrupted trajectory session(s); resumed ${eventRecorder.activeOutcomeCount()} pending outcome(s)."
+                        changedOutcomes.isNotEmpty() -> "Updated ${changedOutcomes.size} pending outcome(s) with gap/recovery status."
+                        else -> it.notice
+                    }
                 )
             }
         }
@@ -171,19 +198,24 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     private suspend fun handleLocalSnapshot(snapshot: TelemetrySnapshot) {
         val enabledRules = _uiState.value.rules.filter { it.enabled }
         val step = eventRecorder.onSnapshot(snapshot, enabledRules)
-        if (step.updatedEvents.isNotEmpty()) {
+        val skippedEv = if (step.updatedEvents.isNotEmpty()) {
             researchStore.upsertEvents(step.updatedEvents)
-        }
-        if (step.updatedOutcomes.isNotEmpty()) {
+        } else 0
+        val skippedOut = if (step.updatedOutcomes.isNotEmpty()) {
             researchStore.upsertOutcomes(step.updatedOutcomes)
+        } else 0
+        if (step.newlyTriggeredCount > 0) {
+            persistEngineState()
         }
-        // Persist compact snapshot + daily UTC archive with minFreeSpaceMb guard
+        // Persist compact snapshot (CONFLICT_IGNORE keeps original capturedAtMs/provenance)
+        // + deduplicated daily UTC archive with minFreeSpaceMb guard
         researchStore.upsertSnapshot(snapshot)
         val appendRes = withContext(Dispatchers.IO) { mlHarvestStore.appendSnapshot(snapshot) }
         val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
         val events = researchStore.loadEvents()
         val outcomes = mergeOutcomes(researchStore.loadOutcomes(), _uiState.value.outcomes)
         val snaps = researchStore.loadSnapshots()
+        val totalConflicts = step.conflictsSkippedCount + skippedEv + skippedOut
         _uiState.update {
             it.copy(
                 events = events,
@@ -193,6 +225,8 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 notice = when {
                     appendRes is HarvestAppendResult.BlockedLowSpace ->
                         "Harvest write blocked: ${appendRes.freeMb} MB free (< ${appendRes.requiredMb} MB min)."
+                    totalConflicts > 0 ->
+                        "Skipped $totalConflicts duplicate/terminal record conflict(s) on ${snapshot.symbol} ${snapshot.timeframe}."
                     step.newlyTriggeredCount > 0 ->
                         "Local rule triggered ${step.newlyTriggeredCount} event(s) on ${snapshot.symbol} ${snapshot.timeframe}!"
                     else -> it.notice
@@ -202,9 +236,15 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private suspend fun persistEngineState() {
+        val cfgJson = runCatching {
+            kotlinx.serialization.json.Json.encodeToString(BoundedRecordingConfig.serializer(), _uiState.value.recordingConfig)
+        }.getOrNull()
         val state = PersistedEngineState(
             hysteresis = hysteresisTracker.exportStates(),
             oiStreaks = historyBuffer.exportOiStreaks(),
+            lastEvaluatedBarClose = eventRecorder.exportLastEvaluatedBarClose(),
+            cooldownRemaining = eventRecorder.exportCooldownRemaining(),
+            recordingConfigJson = cfgJson,
             savedAtMs = System.currentTimeMillis()
         )
         researchStore.saveEngineState(state)
@@ -592,9 +632,10 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update {
             it.copy(
                 recordingConfig = next,
-                notice = "Recording config updated: PRE=${next.preTriggerPoints}, POST=${next.postTriggerPoints}, interval=${next.samplingIntervalMs / 1000L}s."
+                notice = "Recording config saved: PRE=${next.preTriggerPoints}, POST=${next.postTriggerPoints}, interval=${next.samplingIntervalMs / 1_000L}s."
             )
         }
+        viewModelScope.launch { persistEngineState() }
     }
 
     fun deleteRule(rule: ResearchRule) {

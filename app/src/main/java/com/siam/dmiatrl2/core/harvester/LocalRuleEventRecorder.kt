@@ -13,7 +13,8 @@ data class RecorderStepResult(
     val updatedEvents: List<RecordedObservationEvent> = emptyList(),
     val updatedOutcomes: List<TrackedOutcome> = emptyList(),
     val newlyTriggeredCount: Int = 0,
-    val cooldownSuppressedCount: Int = 0
+    val cooldownSuppressedCount: Int = 0,
+    val conflictsSkippedCount: Int = 0
 )
 
 /**
@@ -21,29 +22,18 @@ data class RecorderStepResult(
  *
  * - Maintains bounded rolling pre-trigger buffers per `(symbol, timeframe)`.
  * - Evaluates enabled [ResearchRule]s strictly on newly closed bar timestamps (no duplicate
- *   triggers on repeated polls of the same bar).
- * - Enforces per-`(symbol, timeframe, ruleId)` `cooldownScans`.
- * - Respects [BoundedRecordingConfig.maxConcurrentSessions].
- * - Opens `t-N ... t0 ... t+N` trajectory windows tagged [ObservationProvenance.DMIATRL2_LOCAL_ENGINE]
- *   with `COLLECTING -> COMPLETE / INTERRUPTED` lifecycle.
- * - Tracks forward outcomes via [OutcomeCalculator], preserving exact MFE/MAE, excursion timing,
- *   directional returns (`BULLISH`/`BEARISH`), raw movement without win/loss labels (`NEUTRAL`),
- *   and honest `missingFields` coverage.
+ *   triggers on repeated polls of the same bar, and restart-safe via persisted `lastEvaluatedBarClose`
+ *   + `knownEventIds`).
+ * - Enforces per-`(symbol, timeframe, ruleId)` `cooldownScans` and persists effective recording
+ *   configuration (`targetPrePoints`, `targetPostPoints`, `samplingIntervalMs`, `outcomeHorizonMinutes`)
+ *   on every newly created event so later default edits never alter existing trajectories.
+ * - Enforces `samplingIntervalMs` when appending post-trigger points.
+ * - Tracks forward outcomes with gap detection (`gapDetected`, `coverageNote`, `incompleteReason`)
+ *   and safe startup rehydration for recoverable `PENDING` outcomes.
  */
 class LocalRuleEventRecorder(
     @Volatile private var config: BoundedRecordingConfig = BoundedRecordingConfig()
 ) {
-    @Synchronized
-    fun currentConfig(): BoundedRecordingConfig = config
-
-    @Synchronized
-    fun updateConfig(next: BoundedRecordingConfig) {
-        config = next.copy(
-            preTriggerPoints = next.preTriggerPoints.coerceIn(0, 30),
-            postTriggerPoints = next.postTriggerPoints.coerceIn(0, 30),
-            samplingIntervalMs = next.samplingIntervalMs.coerceAtLeast(0L)
-        )
-    }
     private data class MarketKey(val symbol: String, val timeframe: String)
     private data class RuleKey(val symbol: String, val timeframe: String, val ruleId: String)
 
@@ -65,11 +55,134 @@ class LocalRuleEventRecorder(
     private val preBuffers = HashMap<MarketKey, ArrayDeque<TrajectoryPoint>>()
     private val lastEvaluatedBarClose = HashMap<MarketKey, Long>()
     private val cooldownRemaining = HashMap<RuleKey, Int>()
+    private val knownEventIds = HashSet<String>()
     private val activeTrajectories = LinkedHashMap<String, ActiveTrajectory>()
     private val activeOutcomes = LinkedHashMap<String, ActiveOutcome>()
 
     @Synchronized
+    fun currentConfig(): BoundedRecordingConfig = config
+
+    @Synchronized
+    fun updateConfig(next: BoundedRecordingConfig) {
+        config = next.copy(
+            preTriggerPoints = next.preTriggerPoints.coerceIn(0, 30),
+            postTriggerPoints = next.postTriggerPoints.coerceIn(0, 30),
+            samplingIntervalMs = next.samplingIntervalMs.coerceAtLeast(0L)
+        )
+    }
+
+    @Synchronized
     fun activeSessionCount(): Int = activeTrajectories.size
+
+    @Synchronized
+    fun activeOutcomeCount(): Int = activeOutcomes.size
+
+    /** Exports persisted bar-close watermarks keyed `"SYMBOL|tf"`. */
+    @Synchronized
+    fun exportLastEvaluatedBarClose(): Map<String, Long> =
+        lastEvaluatedBarClose.entries.associate { (k, v) -> "${k.symbol}|${k.timeframe}" to v }
+
+    /** Exports persisted cooldown counters keyed `"SYMBOL|tf|ruleId"`. */
+    @Synchronized
+    fun exportCooldownRemaining(): Map<String, Int> =
+        cooldownRemaining.entries.associate { (k, v) -> "${k.symbol}|${k.timeframe}|${k.ruleId}" to v }
+
+    /** Restores persisted watermarks, cooldowns, and known event IDs on app startup. */
+    @Synchronized
+    fun restoreState(
+        barCloseByKey: Map<String, Long>,
+        cooldownByKey: Map<String, Int>,
+        existingEventIds: Collection<String>
+    ) {
+        for ((raw, ts) in barCloseByKey) {
+            val parts = raw.split('|')
+            if (parts.size == 2 && ts > 0L) {
+                val key = MarketKey(parts[0].uppercase(Locale.US), parts[1].lowercase(Locale.US))
+                val prev = lastEvaluatedBarClose[key] ?: 0L
+                if (ts > prev) lastEvaluatedBarClose[key] = ts
+            }
+        }
+        for ((raw, rem) in cooldownByKey) {
+            val parts = raw.split('|')
+            if (parts.size == 3 && rem > 0) {
+                cooldownRemaining[RuleKey(parts[0].uppercase(Locale.US), parts[1].lowercase(Locale.US), parts[2])] = rem
+            }
+        }
+        knownEventIds.addAll(existingEventIds)
+    }
+
+    /**
+     * Rehydrates `PENDING` outcomes after process restart:
+     * - Irrecoverable outcomes (missing valid entry price, trigger time, horizon, eventId, or symbol)
+     *   transition to [OutcomeStatus.INCOMPLETE] with an explicit `incompleteReason`.
+     * - Recoverable outcomes past horizon (`nowMs >= expiresAtMs`) stay `PENDING` awaiting the next
+     *   genuine observation with `gapDetected = true` and explicit unobserved-horizon note.
+     * - Recoverable outcomes before horizon rehydrate into `activeOutcomes`, marking `gapDetected = true`
+     *   if elapsed downtime exceeded 1.5× the timeframe duration.
+     *
+     * Returns only the outcome rows whose persisted metadata changed (for SQLite upsert).
+     */
+    @Synchronized
+    fun restorePendingOutcomes(
+        outcomes: List<TrackedOutcome>,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<TrackedOutcome> {
+        val changed = ArrayList<TrackedOutcome>()
+        for (raw in outcomes) {
+            if (raw.status != OutcomeStatus.PENDING) continue
+            val invalidReason = validateOutcomeRecoverability(raw)
+            if (invalidReason != null) {
+                changed.add(
+                    raw.copy(
+                        status = OutcomeStatus.INCOMPLETE,
+                        incompleteReason = invalidReason,
+                        gapDetected = true,
+                        coverageNote = "Marked incomplete on startup: $invalidReason"
+                    )
+                )
+                continue
+            }
+
+            val lastSeen = raw.lastObservedAtMs ?: raw.triggeredAtMs
+            val gapThresholdMs = (raw.timeframe.durationMs * 3L) / 2L
+            val afterHorizon = nowMs >= raw.expiresAtMs
+            val hasDowntimeGap = (nowMs - lastSeen) > gapThresholdMs
+
+            val updated = when {
+                afterHorizon -> raw.copy(
+                    gapDetected = true,
+                    coverageNote = "Restarted after horizon — intermediate MFE/MAE unobserved; awaiting genuine exit observation."
+                )
+                hasDowntimeGap -> raw.copy(
+                    gapDetected = true,
+                    coverageNote = "Resumed after restart — gap during downtime; MFE/MAE may miss intermediate extremes."
+                )
+                else -> raw
+            }
+
+            val minObserved = listOfNotNull(updated.entryPrice, updated.currentPrice).minOrNull() ?: updated.entryPrice
+            val maxObserved = listOfNotNull(updated.entryPrice, updated.currentPrice).maxOrNull() ?: updated.entryPrice
+            activeOutcomes[updated.outcomeId] = ActiveOutcome(
+                outcome = updated,
+                minPrice = minObserved,
+                maxPrice = maxObserved,
+                mfeAtMs = updated.mfeAtMs ?: updated.triggeredAtMs,
+                maeAtMs = updated.maeAtMs ?: updated.triggeredAtMs,
+                missing = LinkedHashSet(updated.missingFields)
+            )
+            if (updated != raw) changed.add(updated)
+        }
+        return changed
+    }
+
+    private fun validateOutcomeRecoverability(o: TrackedOutcome): String? = when {
+        o.eventId.isBlank() -> "Missing eventId"
+        o.symbol.isBlank() -> "Missing symbol"
+        !o.entryPrice.isFinite() || o.entryPrice <= 0.0 -> "Missing valid entryPrice"
+        o.triggeredAtMs <= 0L -> "Missing valid triggeredAtMs"
+        o.expiresAtMs <= o.triggeredAtMs -> "Invalid horizon (expiresAtMs <= triggeredAtMs)"
+        else -> null
+    }
 
     @Synchronized
     fun onSnapshot(
@@ -91,6 +204,7 @@ class LocalRuleEventRecorder(
         val updatedOutcomes = ArrayList<TrackedOutcome>()
         var newlyTriggered = 0
         var suppressed = 0
+        var conflictsSkipped = 0
 
         // 1. Advance existing COLLECTING trajectories for this (symbol, timeframe)
         val finishedTrajIds = ArrayList<String>()
@@ -125,6 +239,18 @@ class LocalRuleEventRecorder(
             if (!ao.outcome.symbol.equals(sym, ignoreCase = true) ||
                 ao.outcome.timeframe.apiValue != tfNorm
             ) continue
+            if (obsTs <= ao.outcome.triggeredAtMs) continue
+
+            val prevSeen = ao.outcome.lastObservedAtMs ?: ao.outcome.triggeredAtMs
+            val gapThresholdMs = tfEnum.durationMs * 2L
+            val hitGap = obsTs - prevSeen > gapThresholdMs
+            val nextGap = ao.outcome.gapDetected || hitGap
+            val nextNote = when {
+                ao.outcome.coverageNote != null -> ao.outcome.coverageNote
+                hitGap -> "Observation gap detected between samples; MFE/MAE may miss intermediate extremes."
+                else -> null
+            }
+
             if (price != null) {
                 if (ao.outcome.direction == RuleDirection.BULLISH || ao.outcome.direction == RuleDirection.NEUTRAL) {
                     if (price >= ao.maxPrice) {
@@ -136,7 +262,6 @@ class LocalRuleEventRecorder(
                         ao.maeAtMs = obsTs
                     }
                 } else {
-                    // BEARISH: lower price is favorable (MFE), higher price is adverse (MAE)
                     if (price <= ao.minPrice) {
                         ao.minPrice = price
                         ao.mfeAtMs = obsTs
@@ -175,7 +300,10 @@ class LocalRuleEventRecorder(
                 maeAtMs = ao.maeAtMs,
                 minutesToMfe = minsMfe,
                 minutesToMae = minsMae,
-                missingFields = ao.missing.toList()
+                missingFields = ao.missing.toList(),
+                gapDetected = nextGap,
+                coverageNote = nextNote,
+                lastObservedAtMs = obsTs
             )
             updatedOutcomes.add(ao.outcome)
             if (resolved) resolvedOutcomeIds.add(oId)
@@ -184,9 +312,9 @@ class LocalRuleEventRecorder(
 
         // 3. Evaluate enabled rules strictly on newly closed bars
         val priorBuffer = preBuffers.getOrPut(marketKey) { ArrayDeque() }
+        val effectiveCfg = config
         if (isNewClosedBar) {
             lastEvaluatedBarClose[marketKey] = snapshot.barCloseTimeMs
-            // Decrement cooldown counters for this (symbol, tf)
             val cdIter = cooldownRemaining.entries.iterator()
             while (cdIter.hasNext()) {
                 val entry = cdIter.next()
@@ -208,18 +336,23 @@ class LocalRuleEventRecorder(
                 val eval = ResearchRuleEvaluator.evaluate(rule, snapshot)
                 if (!eval.matched) continue
 
+                val eventId = "local-${rule.id}-${sym}-${tfNorm}-$obsTs"
+                if (eventId in knownEventIds) {
+                    conflictsSkipped++
+                    continue
+                }
+
                 val ruleKey = RuleKey(sym, tfNorm, rule.id)
                 val remaining = cooldownRemaining[ruleKey] ?: 0
                 if (remaining > 0) {
                     suppressed++
                     continue
                 }
-                if (activeTrajectories.size >= config.maxConcurrentSessions.coerceAtLeast(1)) {
+                if (activeTrajectories.size >= effectiveCfg.maxConcurrentSessions.coerceAtLeast(1)) {
                     continue
                 }
 
-                // Build PRE points (t-N .. t-1) from genuine prior buffer ONLY (never fabricated)
-                val preSlice = priorBuffer.toList().takeLast(config.preTriggerPoints.coerceAtLeast(0))
+                val preSlice = priorBuffer.toList().takeLast(effectiveCfg.preTriggerPoints.coerceAtLeast(0))
                 val prePoints = preSlice.mapIndexed { idx, oldPt ->
                     oldPt.copy(
                         stepOffset = -(preSlice.size - idx),
@@ -233,9 +366,9 @@ class LocalRuleEventRecorder(
                     tsMs = obsTs,
                     price = price
                 )
-                val targetPost = config.postTriggerPoints.coerceAtLeast(0)
+                val targetPost = effectiveCfg.postTriggerPoints.coerceAtLeast(0)
                 val initialStatus = if (targetPost == 0) RecordingStatus.COMPLETE else RecordingStatus.COLLECTING
-                val eventId = "local-${rule.id}-${sym}-${tfNorm}-$obsTs"
+                val horizonMins = rule.trackOutcomeMinutes.coerceAtLeast(1)
                 val allPoints = prePoints + triggerPt
                 val event = RecordedObservationEvent(
                     eventId = eventId,
@@ -250,21 +383,22 @@ class LocalRuleEventRecorder(
                     provenance = ObservationProvenance.DMIATRL2_LOCAL_ENGINE,
                     availability = if (snapshot.missingFields.isEmpty()) TelemetryAvailability.AVAILABLE else TelemetryAvailability.PARTIAL,
                     recordingStatus = initialStatus,
-                    targetPrePoints = config.preTriggerPoints.coerceAtLeast(0),
+                    targetPrePoints = effectiveCfg.preTriggerPoints.coerceAtLeast(0),
                     targetPostPoints = targetPost,
-                    samplingIntervalMs = config.samplingIntervalMs,
+                    samplingIntervalMs = effectiveCfg.samplingIntervalMs,
+                    outcomeHorizonMinutes = horizonMins,
                     points = allPoints,
                     missingFields = snapshot.missingFields
                 )
+                knownEventIds.add(eventId)
                 updatedEvents.add(event)
                 if (initialStatus == RecordingStatus.COLLECTING) {
                     activeTrajectories[eventId] = ActiveTrajectory(event = event, targetPost = targetPost)
                 }
 
-                // Create linked forward outcome if entry price is valid
                 if (price != null) {
                     val outcomeId = "out-$eventId"
-                    val expiresAtMs = obsTs + rule.trackOutcomeMinutes.coerceAtLeast(1) * 60_000L
+                    val expiresAtMs = obsTs + horizonMins * 60_000L
                     val missing = LinkedHashSet(snapshot.missingFields)
                     val outcome = TrackedOutcome(
                         outcomeId = outcomeId,
@@ -288,7 +422,8 @@ class LocalRuleEventRecorder(
                         maeAtMs = obsTs,
                         minutesToMfe = 0.0,
                         minutesToMae = 0.0,
-                        missingFields = missing.toList()
+                        missingFields = missing.toList(),
+                        lastObservedAtMs = obsTs
                     )
                     activeOutcomes[outcomeId] = ActiveOutcome(
                         outcome = outcome,
@@ -307,11 +442,11 @@ class LocalRuleEventRecorder(
             }
         }
 
-        // 4. Append current observation to rolling pre-trigger buffer (bounded by maxRamBufferPoints)
+        // 4. Append current observation to rolling pre-trigger buffer
         val lastBufTs = priorBuffer.lastOrNull()?.timestampMs ?: 0L
         if (obsTs > lastBufTs) {
             val bufPt = snapshotToPoint(snapshot, stepOffset = -1, role = TrajectoryRole.PRE, tsMs = obsTs, price = price)
-            val maxBuf = config.maxRamBufferPoints.coerceAtLeast(config.preTriggerPoints).coerceAtLeast(1)
+            val maxBuf = effectiveCfg.maxRamBufferPoints.coerceAtLeast(effectiveCfg.preTriggerPoints).coerceAtLeast(1)
             while (priorBuffer.size >= maxBuf) priorBuffer.removeFirst()
             priorBuffer.addLast(bufPt)
         }
@@ -320,22 +455,19 @@ class LocalRuleEventRecorder(
             updatedEvents = updatedEvents,
             updatedOutcomes = updatedOutcomes,
             newlyTriggeredCount = newlyTriggered,
-            cooldownSuppressedCount = suppressed
+            cooldownSuppressedCount = suppressed,
+            conflictsSkippedCount = conflictsSkipped
         )
     }
 
-    /** Marks any in-flight `COLLECTING` trajectories and `PENDING` outcomes as `INTERRUPTED`. */
+    /** Marks any in-flight `COLLECTING` trajectories as `INTERRUPTED` (leaves `PENDING` outcomes resumable). */
     @Synchronized
     fun markActiveSessionsInterrupted(): RecorderStepResult {
         val events = activeTrajectories.values.map { s ->
             s.event.copy(recordingStatus = RecordingStatus.INTERRUPTED)
         }
-        val outcomes = activeOutcomes.values.map { o ->
-            o.outcome.copy(status = OutcomeStatus.INTERRUPTED)
-        }
         activeTrajectories.clear()
-        activeOutcomes.clear()
-        return RecorderStepResult(updatedEvents = events, updatedOutcomes = outcomes)
+        return RecorderStepResult(updatedEvents = events)
     }
 
     private fun snapshotToPoint(
@@ -365,15 +497,15 @@ class LocalRuleEventRecorder(
  * from a prior process kill into `INTERRUPTED`, preserving all genuine recorded `PRE`/`TRIGGER`
  * points without fabricating missing `POST` bars.
  *
- * `PENDING` outcomes intentionally stay `PENDING` so forward return / MFE / MAE tracking
- * resumes cleanly across restarts.
+ * `PENDING` outcomes remain `PENDING` until [LocalRuleEventRecorder.restorePendingOutcomes]
+ * rehydrates recoverable rows and marks irrecoverable rows [OutcomeStatus.INCOMPLETE].
  */
 object StartupRecoveryHelper {
     fun recoverInterruptedEvents(events: List<RecordedObservationEvent>): List<RecordedObservationEvent> =
         events.filter { it.recordingStatus == RecordingStatus.COLLECTING }
             .map { it.copy(recordingStatus = RecordingStatus.INTERRUPTED) }
 
+    @Suppress("UNUSED_PARAMETER")
     fun recoverInterruptedOutcomes(outcomes: List<TrackedOutcome>): List<TrackedOutcome> =
         emptyList()
 }
-

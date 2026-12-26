@@ -260,4 +260,117 @@ class AuditRiskFixTest {
         val src = file!!.readText(Charsets.UTF_8)
         assertFalse("ChartScreen must never fall back to state.lastCapturedSnapshot", src.contains("lastCapturedSnapshot"))
     }
+
+    @Test
+    fun restartSafety_preventsReTriggerOnSameClosedBarAndPreservesPriorEventConfig() {
+        val t0 = 1_735_200_299_999L
+        val rule = ResearchRule(
+            id = "r-restart", name = "Restart Rule", enabled = true,
+            direction = RuleDirection.BULLISH, cooldownScans = 2, trackOutcomeMinutes = 15,
+            groups = listOf(
+                RuleConditionGroup(
+                    conditions = listOf(
+                        RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GTE, numericValue = 70.0)
+                    )
+                )
+            )
+        )
+
+        val recorder1 = LocalRuleEventRecorder(
+            BoundedRecordingConfig(preTriggerPoints = 3, postTriggerPoints = 4, samplingIntervalMs = 30_000L)
+        )
+        val first = recorder1.onSnapshot(sampleSnapshot(t0, struct = 82.0), listOf(rule))
+        assertEquals(1, first.newlyTriggeredCount)
+        val ev1 = first.updatedEvents.single()
+        assertEquals(3, ev1.targetPrePoints)
+        assertEquals(4, ev1.targetPostPoints)
+        assertEquals(30_000L, ev1.samplingIntervalMs)
+        assertEquals(15, ev1.outcomeHorizonMinutes)
+
+        // Export state simulating persistence before process kill
+        val savedBarCloses = recorder1.exportLastEvaluatedBarClose()
+        val savedCooldowns = recorder1.exportCooldownRemaining()
+
+        // Fresh recorder simulating restart + changed global recording defaults
+        val recorder2 = LocalRuleEventRecorder(
+            BoundedRecordingConfig(preTriggerPoints = 1, postTriggerPoints = 1, samplingIntervalMs = 5_000L)
+        )
+        recorder2.restoreState(savedBarCloses, savedCooldowns, existingEventIds = listOf(ev1.eventId))
+
+        // Same closed bar re-processed after restart -> MUST NOT re-trigger
+        val replaySameBar = recorder2.onSnapshot(sampleSnapshot(t0, capturedAtMs = t0 + 45_000L, struct = 85.0), listOf(rule))
+        assertEquals(0, replaySameBar.newlyTriggeredCount)
+        assertTrue(replaySameBar.updatedEvents.isEmpty())
+
+        // Changing global config never mutates ev1 metadata; next eligible event uses new config
+        assertEquals(4, ev1.targetPostPoints)
+        assertEquals(30_000L, ev1.samplingIntervalMs)
+        assertEquals(15, ev1.outcomeHorizonMinutes)
+
+        // Even if watermark wasn't present, knownEventIds blocks overwriting the same trigger identity
+        val recorder3 = LocalRuleEventRecorder()
+        recorder3.restoreState(emptyMap(), emptyMap(), existingEventIds = listOf(ev1.eventId))
+        val blockedById = recorder3.onSnapshot(sampleSnapshot(t0, struct = 90.0), listOf(rule))
+        assertEquals(0, blockedById.newlyTriggeredCount)
+        assertEquals(1, blockedById.conflictsSkippedCount)
+    }
+
+    @Test
+    fun outcomeRecovery_handlesBeforeHorizonAfterHorizonAndIrrecoverable() {
+        val t0 = 1_735_200_000_000L
+        val horizonMs = 15 * 60_000L
+
+        val beforeHorizon = TrackedOutcome(
+            outcomeId = "out-before", eventId = "ev-before", ruleId = "r1", ruleRevision = 1,
+            direction = RuleDirection.BULLISH, symbol = "BTCUSDT", timeframe = ChartTimeframe.M5,
+            status = OutcomeStatus.PENDING, triggeredAtMs = t0, expiresAtMs = t0 + horizonMs,
+            entryPrice = 50_000.0, currentPrice = 50_000.0, lastObservedAtMs = t0
+        )
+        val afterHorizon = TrackedOutcome(
+            outcomeId = "out-after", eventId = "ev-after", ruleId = "r1", ruleRevision = 1,
+            direction = RuleDirection.BULLISH, symbol = "ETHUSDT", timeframe = ChartTimeframe.M5,
+            status = OutcomeStatus.PENDING, triggeredAtMs = t0, expiresAtMs = t0 + horizonMs,
+            entryPrice = 3_000.0, currentPrice = 3_000.0, lastObservedAtMs = t0
+        )
+        val irrecoverable = TrackedOutcome(
+            outcomeId = "out-bad", eventId = "ev-bad", ruleId = "r1", ruleRevision = 1,
+            direction = RuleDirection.BULLISH, symbol = "SOLUSDT", timeframe = ChartTimeframe.M5,
+            status = OutcomeStatus.PENDING, triggeredAtMs = t0, expiresAtMs = t0, // invalid horizon
+            entryPrice = 0.0, currentPrice = 0.0
+        )
+
+        // 1. Restart BEFORE horizon (+10m downtime > 1.5 * 5m -> gapDetected = true, stays PENDING)
+        val rBefore = LocalRuleEventRecorder()
+        val chBefore = rBefore.restorePendingOutcomes(listOf(beforeHorizon, irrecoverable), nowMs = t0 + 10 * 60_000L)
+        assertEquals(2, chBefore.size)
+        val badUpdated = chBefore.first { it.outcomeId == "out-bad" }
+        assertEquals(OutcomeStatus.INCOMPLETE, badUpdated.status)
+        assertNotNull(badUpdated.incompleteReason)
+        val resumedBefore = chBefore.first { it.outcomeId == "out-before" }
+        assertEquals(OutcomeStatus.PENDING, resumedBefore.status)
+        assertTrue(resumedBefore.gapDetected)
+        assertEquals(1, rBefore.activeOutcomeCount())
+
+        // Resolve resumed outcome at +16m using genuine observation -> preserves gapDetected honesty
+        val resStep = rBefore.onSnapshot(sampleSnapshot(t0 + 16 * 60_000L, livePrice = 50_500.0), emptyList())
+        val resolvedBefore = resStep.updatedOutcomes.single { it.outcomeId == "out-before" }
+        assertEquals(OutcomeStatus.RESOLVED, resolvedBefore.status)
+        assertTrue(resolvedBefore.gapDetected)
+        assertEquals(1.0, resolvedBefore.directionalReturnPct!!, 1e-6)
+
+        // 2. Restart AFTER horizon (+30m > 15m) -> flags gap & unobserved intermediate extremes
+        val rAfter = LocalRuleEventRecorder()
+        val chAfter = rAfter.restorePendingOutcomes(listOf(afterHorizon), nowMs = t0 + 30 * 60_000L)
+        val resumedAfter = chAfter.single()
+        assertEquals(OutcomeStatus.PENDING, resumedAfter.status)
+        assertTrue(resumedAfter.gapDetected)
+        assertTrue(resumedAfter.coverageNote!!.contains("after horizon", ignoreCase = true))
+
+        val ethSnap = sampleSnapshot(t0 + 30 * 60_000L, livePrice = 3_060.0).copy(symbol = "ETHUSDT")
+        val afterStep = rAfter.onSnapshot(ethSnap, emptyList())
+        val resolvedAfter = afterStep.updatedOutcomes.single { it.outcomeId == "out-after" }
+        assertEquals(OutcomeStatus.RESOLVED, resolvedAfter.status)
+        assertTrue(resolvedAfter.gapDetected)
+        assertEquals(2.0, resolvedAfter.directionalReturnPct!!, 1e-6)
+    }
 }

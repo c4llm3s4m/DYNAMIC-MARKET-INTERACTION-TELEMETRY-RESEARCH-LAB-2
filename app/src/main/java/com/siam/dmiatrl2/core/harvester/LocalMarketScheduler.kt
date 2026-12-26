@@ -177,12 +177,15 @@ class LocalMarketScheduler(
         }
 
         val (engineKlines, hasTaker) = LocalTelemetryEvaluator.toEngineKlines(candles)
-        val livePrice = candles.last().close
+        // Pin closed-bar observation price to the latest CLOSED candle so repeated 30s polls
+        // never mix drifting forming-candle prices into a fixed closed-bar ML identity.
+        val lastClosedCandle = if (candles.size > 1) candles[candles.lastIndex - 1] else candles.last()
+        val canonicalClosedPrice = lastClosedCandle.close
         val nowMs = System.currentTimeMillis()
         val input = LocalEvaluationInput(
             symbol = symbol,
             timeframe = tf.apiValue,
-            livePrice = livePrice,
+            livePrice = canonicalClosedPrice,
             klines = engineKlines,
             openInterestHist = LocalTelemetryEvaluator.toEngineOiPoints(oiSamples),
             topTraderPosition = topTrader,

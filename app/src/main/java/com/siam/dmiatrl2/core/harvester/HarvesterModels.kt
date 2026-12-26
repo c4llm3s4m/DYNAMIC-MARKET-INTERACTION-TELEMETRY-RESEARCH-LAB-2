@@ -25,7 +25,8 @@ enum class RecordingStatus(val label: String) {
 enum class OutcomeStatus(val label: String) {
     PENDING("PENDING"),
     RESOLVED("RESOLVED"),
-    INTERRUPTED("INTERRUPTED")
+    INTERRUPTED("INTERRUPTED"),
+    INCOMPLETE("INCOMPLETE")
 }
 
 /**
@@ -86,6 +87,7 @@ data class RecordedObservationEvent(
     val targetPrePoints: Int = 0,
     val targetPostPoints: Int = 0,
     val samplingIntervalMs: Long = 0L,
+    val outcomeHorizonMinutes: Int = 0,
     val points: List<TrajectoryPoint> = emptyList(),
     val missingFields: List<String> = emptyList()
 )
@@ -115,5 +117,9 @@ data class TrackedOutcome(
     val maeAtMs: Long? = null,
     val minutesToMfe: Double? = null,
     val minutesToMae: Double? = null,
-    val missingFields: List<String> = emptyList()
+    val missingFields: List<String> = emptyList(),
+    val gapDetected: Boolean = false,
+    val coverageNote: String? = null,
+    val incompleteReason: String? = null,
+    val lastObservedAtMs: Long? = null
 )

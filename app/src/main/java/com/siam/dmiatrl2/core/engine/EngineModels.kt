@@ -73,6 +73,9 @@ data class PersistedHysteresisEntry(
 data class PersistedEngineState(
     val hysteresis: List<PersistedHysteresisEntry> = emptyList(),
     val oiStreaks: Map<String, Int> = emptyMap(),
+    val lastEvaluatedBarClose: Map<String, Long> = emptyMap(),
+    val cooldownRemaining: Map<String, Int> = emptyMap(),
+    val recordingConfigJson: String? = null,
     val savedAtMs: Long = 0L
 )
 

@@ -188,12 +188,42 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         writableDatabase.delete("research_rules", "id = ?", arrayOf(id))
     }
 
-    suspend fun upsertEvents(events: List<RecordedObservationEvent>) = withContext(Dispatchers.IO) {
-        if (events.isEmpty()) return@withContext
+    /**
+     * Persists observation events while NEVER overwriting an existing terminal
+     * (`COMPLETE` or `INTERRUPTED`) event with a newly generated record for the same `event_id`.
+     * Returns the count of skipped conflicts.
+     */
+    suspend fun upsertEvents(events: List<RecordedObservationEvent>): Int = withContext(Dispatchers.IO) {
+        if (events.isEmpty()) return@withContext 0
         val db = writableDatabase
+        var skippedConflicts = 0
         db.beginTransaction()
         try {
             for (ev in events) {
+                val existingJson = db.rawQuery(
+                    "SELECT event_json FROM observation_events WHERE event_id = ?",
+                    arrayOf(ev.eventId)
+                ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                if (existingJson != null) {
+                    val existing = runCatching {
+                        json.decodeFromString(RecordedObservationEvent.serializer(), existingJson)
+                    }.getOrNull()
+                    if (existing != null &&
+                        (existing.recordingStatus == RecordingStatus.COMPLETE ||
+                            existing.recordingStatus == RecordingStatus.INTERRUPTED) &&
+                        ev.recordingStatus == RecordingStatus.COLLECTING
+                    ) {
+                        skippedConflicts++
+                        continue
+                    }
+                    if (existing != null &&
+                        existing.recordingStatus == RecordingStatus.COMPLETE &&
+                        existing.points.size > ev.points.size
+                    ) {
+                        skippedConflicts++
+                        continue
+                    }
+                }
                 db.insertWithOnConflict(
                     "observation_events", null,
                     ContentValues().apply {
@@ -211,6 +241,7 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+        skippedConflicts
     }
 
     suspend fun loadEvents(limit: Int = 200): List<RecordedObservationEvent> = withContext(Dispatchers.IO) {
@@ -228,12 +259,29 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         out
     }
 
-    suspend fun upsertOutcomes(outcomes: List<TrackedOutcome>) = withContext(Dispatchers.IO) {
-        if (outcomes.isEmpty()) return@withContext
+    /**
+     * Persists tracked outcomes while NEVER overwriting an existing terminal
+     * (`RESOLVED`, `INTERRUPTED`, `INCOMPLETE`) outcome with a fresh `PENDING` record.
+     * Returns the count of skipped conflicts.
+     */
+    suspend fun upsertOutcomes(outcomes: List<TrackedOutcome>): Int = withContext(Dispatchers.IO) {
+        if (outcomes.isEmpty()) return@withContext 0
         val db = writableDatabase
+        var skippedConflicts = 0
         db.beginTransaction()
         try {
             for (o in outcomes) {
+                val existingStatus = db.rawQuery(
+                    "SELECT status FROM tracked_outcomes WHERE outcome_id = ?",
+                    arrayOf(o.outcomeId)
+                ).use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                val isExistingTerminal = existingStatus == OutcomeStatus.RESOLVED.name ||
+                    existingStatus == OutcomeStatus.INTERRUPTED.name ||
+                    existingStatus == OutcomeStatus.INCOMPLETE.name
+                if (isExistingTerminal && o.status == OutcomeStatus.PENDING) {
+                    skippedConflicts++
+                    continue
+                }
                 db.insertWithOnConflict(
                     "tracked_outcomes", null,
                     ContentValues().apply {
@@ -252,6 +300,7 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
+        skippedConflicts
     }
 
     suspend fun loadOutcomes(limit: Int = 200): List<TrackedOutcome> = withContext(Dispatchers.IO) {
@@ -269,6 +318,7 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         out
     }
 
+    /** Preserves original `capturedAtMs` and provenance via `CONFLICT_IGNORE` on `observation_id`. */
     suspend fun upsertSnapshot(snapshot: TelemetrySnapshot) = withContext(Dispatchers.IO) {
         writableDatabase.insertWithOnConflict(
             "imported_snapshots", null,
@@ -280,7 +330,7 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
                 put("provenance", snapshot.provenance.name)
                 put("snapshot_json", json.encodeToString(TelemetrySnapshot.serializer(), snapshot))
             },
-            SQLiteDatabase.CONFLICT_REPLACE
+            SQLiteDatabase.CONFLICT_IGNORE
         )
     }
 

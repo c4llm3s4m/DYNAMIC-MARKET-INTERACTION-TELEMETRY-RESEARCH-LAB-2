@@ -743,6 +743,11 @@ private fun OutcomesTabContent(state: RuleStudioUiState, viewModel: RuleStudioVi
                             if (o.missingFields.isNotEmpty()) {
                                 Text("Missing: ${o.missingFields.joinToString(", ")}", color = WarnAmber, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                             }
+                            if (!o.incompleteReason.isNullOrBlank()) {
+                                Text("Incomplete: ${o.incompleteReason}", color = BearRed, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                            } else if (o.gapDetected && !o.coverageNote.isNullOrBlank()) {
+                                Text("Gap: ${o.coverageNote}", color = WarnAmber, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                            }
                             val provLabel = linkedTraj?.provenance?.label
                                 ?: if (o.outcomeId.startsWith("out-local-")) "Local Engine" else "Imported Archive"
                             Text(

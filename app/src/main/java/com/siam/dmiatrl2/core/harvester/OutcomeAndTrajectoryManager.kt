@@ -372,7 +372,8 @@ object RestrictedExporter {
             "recordingStatus", "provenance", "stepOffset", "role", "timestampMs", "price"
         ) + TRAJECTORY_NUM_KEYS + ALL_ENUM_KEYS + ALL_BOOL_KEYS + listOf(
             "outcomeStatus", "rawReturnPct", "directionalReturnPct",
-            "mfePct", "maePct", "minutesToMfe", "minutesToMae", "missingFields"
+            "mfePct", "maePct", "minutesToMfe", "minutesToMae",
+            "gapDetected", "coverageNote", "incompleteReason", "missingFields"
         )
         BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { w ->
             w.write(header.joinToString(","))
@@ -407,6 +408,9 @@ object RestrictedExporter {
                         out?.maePct?.takeIf { it.isFinite() }?.toString().orEmpty(),
                         out?.minutesToMfe?.takeIf { it.isFinite() }?.toString().orEmpty(),
                         out?.minutesToMae?.takeIf { it.isFinite() }?.toString().orEmpty(),
+                        out?.gapDetected?.toString().orEmpty(),
+                        esc(out?.coverageNote.orEmpty()),
+                        esc(out?.incompleteReason.orEmpty()),
                         esc(pt.missingFields.joinToString(";"))
                     )
                     w.write((base + nums + enums + bools + outCols).joinToString(","))
