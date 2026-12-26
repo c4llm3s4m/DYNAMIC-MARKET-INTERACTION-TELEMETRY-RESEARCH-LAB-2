@@ -39,6 +39,9 @@ class MainActivity : ComponentActivity() {
                     chartViewModel.externalLocalSnapshotProvider = { sym, tf ->
                         ruleStudioViewModel.latestLocalSnapshotFor(sym, tf)
                     }
+                    chartViewModel.externalPersistedSnapshotProvider = { sym, tf, barCloseMs ->
+                        ruleStudioViewModel.findPersistedSnapshotForBar(sym, tf, barCloseMs)
+                    }
                 }
 
                 ChartScreen(

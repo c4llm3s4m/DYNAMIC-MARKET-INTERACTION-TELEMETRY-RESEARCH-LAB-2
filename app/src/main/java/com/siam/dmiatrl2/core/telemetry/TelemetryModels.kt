@@ -21,7 +21,10 @@ enum class ObservationProvenance(val label: String) {
     DMIATRL2_CHART_ONLY("Chart Only"),
 
     /** Telemetry computed locally by DMIATRL2's ported pure-Kotlin V5 engine pipeline. */
-    DMIATRL2_LOCAL_ENGINE("Local Engine")
+    DMIATRL2_LOCAL_ENGINE("Local Engine"),
+
+    /** Historical candle telemetry reconstructed on-demand strictly from data <= barCloseTimeMs. */
+    DMIATRL2_HISTORICAL_RECONSTRUCTED("Historical (Reconstructed)")
 }
 
 /**

@@ -520,24 +520,47 @@ fun ChartScreen(
                             OutlinedButton(onClick = { viewModel.captureSelectedObservation() }) {
                                 Text("Capture Now", fontSize = 11.sp, color = BullGreen)
                             }
-                        }
-                        OutlinedButton(onClick = {
-                            val seed = if (sel is ChartSelection.CandleSelection) {
-                                viewModel.resolveLocalSnapshotForSelection(
-                                    com.siam.dmiatrl2.core.chart.OhlcvCandle(
-                                        sel.openTimeMs, sel.closeTimeMs, sel.open, sel.high, sel.low, sel.close, sel.volume, sel.isClosed
+                            if (sel.isClosed && state.matchedLocalSnapshot == null) {
+                                OutlinedButton(
+                                    onClick = { viewModel.reconstructTelemetryForSelection() },
+                                    enabled = !state.isReconstructingHistorical
+                                ) {
+                                    Text(
+                                        if (state.isReconstructingHistorical) "Reconstructing…" else "Reconstruct Telemetry",
+                                        fontSize = 11.sp,
+                                        color = WarnAmber
                                     )
-                                )
-                            } else {
-                                null
+                                }
                             }
-                            if (seed != null) {
-                                onOpenRuleStudio(seed, state.symbol, state.timeframe)
-                            } else {
-                                viewModel.notifyNoExactSnapshotForSelection()
+                        }
+                        OutlinedButton(
+                            enabled = !state.isReconstructingHistorical,
+                            onClick = {
+                                if (sel is ChartSelection.CandleSelection) {
+                                    val seed = viewModel.resolveLocalSnapshotForSelection(
+                                        com.siam.dmiatrl2.core.chart.OhlcvCandle(
+                                            sel.openTimeMs, sel.closeTimeMs, sel.open, sel.high, sel.low, sel.close, sel.volume, sel.isClosed
+                                        )
+                                    )
+                                    if (seed != null) {
+                                        onOpenRuleStudio(seed, state.symbol, state.timeframe)
+                                    } else if (sel.isClosed) {
+                                        viewModel.reconstructTelemetryForSelection { reconstructed ->
+                                            onOpenRuleStudio(reconstructed, state.symbol, state.timeframe)
+                                        }
+                                    } else {
+                                        viewModel.notifyNoExactSnapshotForSelection()
+                                    }
+                                } else {
+                                    viewModel.notifyNoExactSnapshotForSelection()
+                                }
                             }
-                        }) {
-                            Text("Create Rule", fontSize = 11.sp, color = TextPri)
+                        ) {
+                            Text(
+                                if (state.isReconstructingHistorical) "Loading…" else "Create Rule",
+                                fontSize = 11.sp,
+                                color = TextPri
+                            )
                         }
                     }
                 }
@@ -557,6 +580,7 @@ fun ChartScreen(
     }
 
     if (state.showTelemetryDialog) {
+        val inspectedSnap = viewModel.resolveInspectedTelemetrySnapshot(state.selection, state.matchedLocalSnapshot)
         AlertDialog(
             containerColor = PanelDark,
             onDismissRequest = { viewModel.dismissTelemetryInspector() },
@@ -574,7 +598,6 @@ fun ChartScreen(
                         "Scheduler: ${schedulerState.statusNote} · Watchlist: ${schedulerState.watchlist.size} symbol(s)",
                         color = TextSec, fontSize = 10.sp
                     )
-                    val inspectedSnap = viewModel.resolveInspectedTelemetrySnapshot(state.selection, state.matchedLocalSnapshot)
                     state.snapshotCheckNote?.let { note ->
                         Text(
                             text = note,
@@ -582,8 +605,8 @@ fun ChartScreen(
                             fontSize = 10.sp
                         )
                     }
-                    if (state.isComputingLocal) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = BullGreen)
+                    if (state.isComputingLocal || state.isReconstructingHistorical) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = if (state.isReconstructingHistorical) WarnAmber else BullGreen)
                     }
                     if (inspectedSnap != null) {
                         val barTimeStr = if (inspectedSnap.barCloseTimeMs > 0L) {
@@ -593,7 +616,7 @@ fun ChartScreen(
                         }
                         Text(
                             "${inspectedSnap.provenance.label} · ${inspectedSnap.symbol} ${inspectedSnap.timeframe} · $barTimeStr",
-                            color = TextSec,
+                            color = if (inspectedSnap.provenance == ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED) WarnAmber else TextSec,
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace
                         )
@@ -627,7 +650,16 @@ fun ChartScreen(
                 }
             },
             confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val curSel = state.selection
+                    if (curSel is ChartSelection.CandleSelection && curSel.isClosed && inspectedSnap == null) {
+                        TextButton(
+                            enabled = !state.isReconstructingHistorical,
+                            onClick = { viewModel.reconstructTelemetryForSelection() }
+                        ) {
+                            Text(if (state.isReconstructingHistorical) "Fetching…" else "Reconstruct", color = WarnAmber)
+                        }
+                    }
                     TextButton(onClick = { viewModel.computeLocalTelemetryForChart() }) {
                         Text("Re-run Local", color = TextPri)
                     }

@@ -195,6 +195,13 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun latestLocalSnapshotFor(symbol: String, tf: ChartTimeframe): TelemetrySnapshot? =
         scheduler.latestSnapshotFor(symbol, tf)
 
+    /** Looks up an exact persisted snapshot (live, archive, or reconstructed) from SQLite. */
+    suspend fun findPersistedSnapshotForBar(
+        symbol: String,
+        tf: ChartTimeframe,
+        barCloseMs: Long
+    ): TelemetrySnapshot? = researchStore.findSnapshotForBar(symbol, tf.apiValue, barCloseMs)
+
     private suspend fun handleLocalSnapshot(snapshot: TelemetrySnapshot) {
         val enabledRules = _uiState.value.rules.filter { it.enabled }
         val step = eventRecorder.onSnapshot(snapshot, enabledRules)

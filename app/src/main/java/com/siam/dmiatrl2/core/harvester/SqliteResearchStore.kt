@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import com.siam.dmiatrl2.core.engine.PersistedEngineState
 import com.siam.dmiatrl2.core.rules.ResearchRule
 import com.siam.dmiatrl2.core.rules.RuleJsonCodec
+import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -347,6 +348,45 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
             }
         }
         out
+    }
+
+    /**
+     * Looks up an exact persisted snapshot for `(symbol, timeframe, barCloseMs)` within
+     * [toleranceMs], preferring `DMIATRL2_LOCAL_ENGINE` over reconstructed or archive rows.
+     */
+    suspend fun findSnapshotForBar(
+        symbol: String,
+        timeframe: String,
+        barCloseMs: Long,
+        toleranceMs: Long = 1_000L
+    ): TelemetrySnapshot? = withContext(Dispatchers.IO) {
+        if (barCloseMs <= 0L) return@withContext null
+        val lo = (barCloseMs - toleranceMs).coerceAtLeast(0L)
+        val hi = barCloseMs + toleranceMs
+        val candidates = ArrayList<TelemetrySnapshot>()
+        readableDatabase.rawQuery(
+            """
+            SELECT snapshot_json FROM imported_snapshots
+            WHERE UPPER(symbol) = UPPER(?) AND LOWER(timeframe) = LOWER(?)
+              AND bar_close_ms BETWEEN ? AND ?
+            """.trimIndent(),
+            arrayOf(symbol.trim(), timeframe.trim(), lo.toString(), hi.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                runCatching {
+                    json.decodeFromString(TelemetrySnapshot.serializer(), c.getString(0))
+                }.getOrNull()?.let(candidates::add)
+            }
+        }
+        candidates.minByOrNull { snap ->
+            when (snap.provenance) {
+                ObservationProvenance.DMIATRL2_LOCAL_ENGINE -> 0
+                ObservationProvenance.SCANNER_IMPORTED_ARCHIVE -> 1
+                ObservationProvenance.SCANNER_IPC_LIVE -> 2
+                ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED -> 3
+                ObservationProvenance.DMIATRL2_CHART_ONLY -> 4
+            }
+        }
     }
 
     suspend fun saveEngineState(state: PersistedEngineState) = withContext(Dispatchers.IO) {

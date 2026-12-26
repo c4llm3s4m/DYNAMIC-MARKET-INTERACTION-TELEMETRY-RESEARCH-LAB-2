@@ -339,6 +339,12 @@ data class CaptureResolution(
 object LocalCaptureMatcher {
     const val TIMESTAMP_TOLERANCE_MS = 1_000L
 
+    private val MATCHABLE_PROVENANCES = setOf(
+        ObservationProvenance.DMIATRL2_LOCAL_ENGINE,
+        ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED,
+        ObservationProvenance.SCANNER_IMPORTED_ARCHIVE
+    )
+
     fun matchesChartCandle(
         snapshot: TelemetrySnapshot,
         targetSymbol: String,
@@ -347,7 +353,7 @@ object LocalCaptureMatcher {
         candleCloseTimeMs: Long,
         isCandleClosed: Boolean
     ): Boolean {
-        if (snapshot.provenance != ObservationProvenance.DMIATRL2_LOCAL_ENGINE) return false
+        if (snapshot.provenance !in MATCHABLE_PROVENANCES) return false
         if (!snapshot.symbol.equals(targetSymbol.trim(), ignoreCase = true)) return false
         if (!snapshot.timeframe.equals(targetTimeframe.trim(), ignoreCase = true)) return false
         return if (isCandleClosed) {
@@ -374,7 +380,7 @@ object LocalCaptureMatcher {
             matchesChartCandle(snap, targetSymbol, targetTimeframe, candleOpenTimeMs, candleCloseTimeMs, isCandleClosed)
         }
         return if (matched != null) {
-            CaptureResolution(ObservationProvenance.DMIATRL2_LOCAL_ENGINE, matched)
+            CaptureResolution(matched.provenance, matched)
         } else {
             CaptureResolution(ObservationProvenance.DMIATRL2_CHART_ONLY, null)
         }

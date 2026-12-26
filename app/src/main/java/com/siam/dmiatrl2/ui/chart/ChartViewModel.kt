@@ -30,6 +30,8 @@ import com.siam.dmiatrl2.core.chart.indicators.RawIntensitySettings
 import com.siam.dmiatrl2.core.chart.indicators.TsiIndicator
 import com.siam.dmiatrl2.core.chart.indicators.TsiSeriesResult
 import com.siam.dmiatrl2.core.chart.indicators.TsiSettings
+import com.siam.dmiatrl2.core.engine.BinanceHistoricalDataSource
+import com.siam.dmiatrl2.core.engine.HistoricalTelemetryReconstructor
 import com.siam.dmiatrl2.core.engine.LocalCaptureMatcher
 import com.siam.dmiatrl2.core.engine.LocalEvaluationInput
 import com.siam.dmiatrl2.core.engine.LocalTelemetryEvaluator
@@ -88,6 +90,7 @@ data class ChartUiState(
     val localSnapshot: TelemetrySnapshot? = null,
     val matchedLocalSnapshot: TelemetrySnapshot? = null,
     val isComputingLocal: Boolean = false,
+    val isReconstructingHistorical: Boolean = false,
     val localEngineNote: String? = null,
     val lastCapturedSnapshot: TelemetrySnapshot? = null,
     val capturedCount: Int = 0,
@@ -102,9 +105,15 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     private val store = SqliteChartStore(application)
     private val historyBuffer = TelemetryHistoryBuffer()
     private val hysteresisTracker = StageHysteresisTracker()
+    private val reconstructor = HistoricalTelemetryReconstructor(BinanceHistoricalDataSource(api))
+    private val persistedMatchCache = object : LinkedHashMap<String, TelemetrySnapshot>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TelemetrySnapshot>?): Boolean = size > 128
+    }
 
     /** Optional lookup into Rule Studio's live `LocalMarketScheduler` snapshot cache. */
     var externalLocalSnapshotProvider: ((String, ChartTimeframe) -> TelemetrySnapshot?)? = null
+    /** Optional exact lookup into Rule Studio's persisted SQLite `imported_snapshots` table. */
+    var externalPersistedSnapshotProvider: (suspend (String, ChartTimeframe, Long) -> TelemetrySnapshot?)? = null
     /** Optional notification fired whenever the live WebSocket finalizes a closed bar (`x = true`). */
     var onLiveCandleClosed: ((String, ChartTimeframe, OhlcvCandle) -> Unit)? = null
 
@@ -131,6 +140,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     private var oiJob: Job? = null
     private var indicatorJob: Job? = null
     private var localEngineJob: Job? = null
+    private var reconstructJob: Job? = null
+    private var persistedLookupJob: Job? = null
     private var gapFillJob: Job? = null
     private var olderExhaustedForKey = HashSet<String>()
 
@@ -270,12 +281,22 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Matches only an exact fresh `DMIATRL2_LOCAL_ENGINE` bar — never substitutes for older candles. */
+    /**
+     * Matches only an exact snapshot for the selected `(symbol, timeframe, bar)`:
+     * 1. Scheduler live `DMIATRL2_LOCAL_ENGINE` snapshot (in-memory)
+     * 2. Chart's own live `DMIATRL2_LOCAL_ENGINE` snapshot (in-memory)
+     * 3. Previously looked-up SQLite `imported_snapshots` row (keeps original provenance)
+     * 4. Cached on-demand `DMIATRL2_HISTORICAL_RECONSTRUCTED` snapshot (in-memory)
+     * Never substitutes a newer/unrelated bar.
+     */
     fun resolveLocalSnapshotForSelection(candle: OhlcvCandle): TelemetrySnapshot? {
         val state = _uiState.value
+        val key = persistedKey(state.symbol, state.timeframe, candle.closeTimeMs)
         val candidates = buildList {
             externalLocalSnapshotProvider?.invoke(state.symbol, state.timeframe)?.let(this::add)
             state.localSnapshot?.let(this::add)
+            synchronized(persistedMatchCache) { persistedMatchCache[key] }?.let(this::add)
+            reconstructor.getCached(state.symbol, state.timeframe, candle.openTimeMs)?.snapshot?.let(this::add)
         }
         return LocalCaptureMatcher.resolveCapture(
             candidates = candidates,
@@ -285,6 +306,145 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
             candleCloseTimeMs = candle.closeTimeMs,
             isCandleClosed = candle.isClosed
         ).matchedSnapshot
+    }
+
+    private fun persistedKey(symbol: String, tf: ChartTimeframe, closeMs: Long): String =
+        "${symbol.trim().uppercase()}|${tf.apiValue}|$closeMs"
+
+    private fun refreshPersistedSnapshotForSelection(sel: ChartSelection.CandleSelection) {
+        if (!sel.isClosed) {
+            updateSnapshotMatchNote()
+            return
+        }
+        persistedLookupJob?.cancel()
+        updateSnapshotMatchNote()
+        val provider = externalPersistedSnapshotProvider ?: return
+        persistedLookupJob = viewModelScope.launch {
+            val found = runCatching { provider(sel.symbol, sel.timeframe, sel.closeTimeMs) }.getOrNull()
+            if (found != null) {
+                synchronized(persistedMatchCache) {
+                    persistedMatchCache[persistedKey(sel.symbol, sel.timeframe, sel.closeTimeMs)] = found
+                }
+                val cur = _uiState.value.selection
+                if (cur is ChartSelection.CandleSelection &&
+                    cur.symbol == sel.symbol &&
+                    cur.timeframe == sel.timeframe &&
+                    cur.openTimeMs == sel.openTimeMs
+                ) {
+                    updateSnapshotMatchNote()
+                }
+            }
+        }
+    }
+
+    /**
+     * On-demand historical V5 telemetry resolution for the selected closed candle:
+     * 1. Returns exact in-memory / scheduler / cached reconstructed snapshot if present.
+     * 2. Checks persisted SQLite `imported_snapshots` FIRST (preserving original live/archive provenance).
+     * 3. Otherwise fetches historical Binance data strictly `<= candle.closeTimeMs` via
+     *    [HistoricalTelemetryReconstructor] with zero live leakage and zero side effects on
+     *    `LocalRuleEventRecorder` or `LocalMlHarvestStore`.
+     */
+    fun reconstructTelemetryForSelection(onReady: ((TelemetrySnapshot) -> Unit)? = null) {
+        val state = _uiState.value
+        val sel = state.selection
+        if (sel !is ChartSelection.CandleSelection) {
+            notifyNoExactSnapshotForSelection()
+            return
+        }
+        if (!sel.isClosed) {
+            _uiState.update {
+                it.copy(statusNotice = "Wait for the forming candle to close before reconstructing historical telemetry.")
+            }
+            return
+        }
+        val candle = OhlcvCandle(
+            sel.openTimeMs, sel.closeTimeMs, sel.open, sel.high, sel.low, sel.close, sel.volume, sel.isClosed
+        )
+        resolveLocalSnapshotForSelection(candle)?.let { existing ->
+            updateSnapshotMatchNote()
+            _uiState.update {
+                it.copy(
+                    matchedLocalSnapshot = existing,
+                    statusNotice = "Matched existing ${existing.provenance.label} snapshot for ${sel.symbol} ${sel.timeframe.label}."
+                )
+            }
+            onReady?.invoke(existing)
+            return
+        }
+
+        reconstructJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isReconstructingHistorical = true,
+                statusNotice = "Reconstructing historical telemetry for ${sel.symbol} ${sel.timeframe.label}…"
+            )
+        }
+        reconstructJob = viewModelScope.launch {
+            try {
+                // Step 1: Always check persisted SQLite snapshots FIRST (never discard original live/archive data)
+                val persisted = externalPersistedSnapshotProvider?.let { provider ->
+                    runCatching { provider(sel.symbol, sel.timeframe, sel.closeTimeMs) }.getOrNull()
+                }
+                if (persisted != null) {
+                    synchronized(persistedMatchCache) {
+                        persistedMatchCache[persistedKey(sel.symbol, sel.timeframe, sel.closeTimeMs)] = persisted
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isReconstructingHistorical = false,
+                            matchedLocalSnapshot = persisted,
+                            snapshotCheckNote = "Matched persisted ${persisted.provenance.name} bar (${persisted.observationId}).",
+                            statusNotice = "Loaded persisted ${persisted.provenance.label} snapshot."
+                        )
+                    }
+                    onReady?.invoke(persisted)
+                    return@launch
+                }
+
+                // Step 2: Reconstruct strictly from historical Binance endpoints <= barCloseTimeMs
+                if (!isNetworkConnected()) {
+                    _uiState.update {
+                        it.copy(
+                            isReconstructingHistorical = false,
+                            statusNotice = "Offline — cannot reconstruct historical telemetry for unrecorded bar."
+                        )
+                    }
+                    return@launch
+                }
+                val res = reconstructor.reconstruct(
+                    symbol = sel.symbol,
+                    timeframe = sel.timeframe,
+                    targetBarOpenTimeMs = sel.openTimeMs,
+                    targetBarCloseTimeMs = sel.closeTimeMs
+                )
+                val cur = _uiState.value.selection
+                val stillSelected = cur is ChartSelection.CandleSelection &&
+                    cur.symbol == sel.symbol &&
+                    cur.timeframe == sel.timeframe &&
+                    cur.openTimeMs == sel.openTimeMs
+                if (stillSelected) {
+                    _uiState.update {
+                        it.copy(
+                            isReconstructingHistorical = false,
+                            matchedLocalSnapshot = res.snapshot,
+                            snapshotCheckNote = res.statusNote,
+                            statusNotice = res.statusNote
+                        )
+                    }
+                    onReady?.invoke(res.snapshot)
+                } else {
+                    _uiState.update { it.copy(isReconstructingHistorical = false) }
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isReconstructingHistorical = false,
+                        statusNotice = "Historical reconstruction unavailable: ${e.message}"
+                    )
+                }
+            }
+        }
     }
 
     /**
@@ -380,6 +540,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
                         statusNotice = null
                     )
                 }
+                refreshPersistedSnapshotForSelection(sel)
             }
             ChartToolMode.RANGE -> {
                 val start = state.pendingRangeStart
@@ -653,12 +814,19 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
             null -> state.window.allAscending().lastOrNull() ?: return
         }
         viewModelScope.launch {
-            val matchedLocal = resolveLocalSnapshotForSelection(candle)
-            val provenance = if (matchedLocal != null) {
-                ObservationProvenance.DMIATRL2_LOCAL_ENGINE
-            } else {
-                ObservationProvenance.DMIATRL2_CHART_ONLY
+            var matchedLocal = resolveLocalSnapshotForSelection(candle)
+            if (matchedLocal == null && candle.isClosed) {
+                val persisted = externalPersistedSnapshotProvider?.let { provider ->
+                    runCatching { provider(state.symbol, state.timeframe, candle.closeTimeMs) }.getOrNull()
+                }
+                if (persisted != null) {
+                    synchronized(persistedMatchCache) {
+                        persistedMatchCache[persistedKey(state.symbol, state.timeframe, candle.closeTimeMs)] = persisted
+                    }
+                    matchedLocal = persisted
+                }
             }
+            val provenance = matchedLocal?.provenance ?: ObservationProvenance.DMIATRL2_CHART_ONLY
             val record = ChartObservationRecord(
                 observationId = "chart-${UUID.randomUUID().toString().take(12)}",
                 symbol = state.symbol,
@@ -960,6 +1128,8 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         oiJob?.cancel()
         indicatorJob?.cancel()
         localEngineJob?.cancel()
+        reconstructJob?.cancel()
+        persistedLookupJob?.cancel()
         gapFillJob?.cancel()
         store.close()
         super.onCleared()

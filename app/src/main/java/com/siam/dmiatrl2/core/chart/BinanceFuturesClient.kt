@@ -25,6 +25,13 @@ data class OiPaginationResult(
     val hitRetentionBoundary: Boolean
 )
 
+data class HistoricalFundingPoint(
+    val symbol: String,
+    val fundingTimeMs: Long,
+    val fundingRate: Double,
+    val markPrice: Double? = null
+)
+
 /**
  * Pure parsers for public Binance USD-M Futures REST responses.
  * Strictly separates closed vs. forming candles and skips malformed/non-finite entries.
@@ -93,6 +100,14 @@ object BinanceParsers {
         val lastPrice: String = "0",
         val quoteVolume: String = "0",
         val closeTime: Long = 0L
+    )
+
+    @Serializable
+    private data class FundingRateHistoryDto(
+        val symbol: String = "",
+        val fundingRate: String = "0",
+        val fundingTime: Long = 0L,
+        val markPrice: String? = null
     )
 
     fun parseRestKlines(
@@ -242,6 +257,22 @@ object BinanceParsers {
         )
     }
 
+    fun parseFundingRateHistory(body: String, fallbackSymbol: String): List<HistoricalFundingPoint> {
+        val dtos = runCatching { json.decodeFromString<List<FundingRateHistoryDto>>(body) }.getOrNull()
+            ?: return emptyList()
+        return dtos.mapNotNull { dto ->
+            val rate = dto.fundingRate.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return@mapNotNull null
+            if (dto.fundingTime <= 0L) return@mapNotNull null
+            val mark = dto.markPrice?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+            HistoricalFundingPoint(
+                symbol = dto.symbol.ifEmpty { fallbackSymbol }.uppercase(),
+                fundingTimeMs = dto.fundingTime,
+                fundingRate = rate,
+                markPrice = mark
+            )
+        }.sortedBy { it.fundingTimeMs }
+    }
+
     private fun fallbackTickSize(precision: Int): Double {
         var tick = 1.0
         repeat(precision.coerceIn(0, 8)) { tick /= 10.0 }
@@ -364,7 +395,8 @@ class BinanceFuturesClient(
         symbol: String,
         timeframe: ChartTimeframe,
         limit: Int = OiSample.MAX_PAGE_LIMIT,
-        endTimeMs: Long? = null
+        endTimeMs: Long? = null,
+        startTimeMs: Long? = null
     ): List<OiSample> {
         val safeSym = symbol.trim().uppercase()
         val period = OiSample.clampedBinancePeriod(timeframe)
@@ -374,6 +406,7 @@ class BinanceFuturesClient(
             append("/futures/data/openInterestHist?symbol=").append(safeSym)
             append("&period=").append(period)
             append("&limit=").append(safeLimit)
+            if (startTimeMs != null && startTimeMs > 0L) append("&startTime=").append(startTimeMs)
             if (endTimeMs != null && endTimeMs > 0L) append("&endTime=").append(endTimeMs)
         }
         return BinanceParsers.parseOpenInterestHist(executeGet(url), safeSym, period)
@@ -393,34 +426,67 @@ class BinanceFuturesClient(
         return BinanceParsers.parsePremiumIndex(body, safeSym)
     }
 
+    /** `/fapi/v1/fundingRate` — historical funding settlements at or before `endTimeMs`. */
+    suspend fun fetchFundingRateHistory(
+        symbol: String,
+        limit: Int = 10,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null
+    ): List<HistoricalFundingPoint> {
+        val safeSym = symbol.trim().uppercase()
+        val safeLimit = limit.coerceIn(1, 1000)
+        val url = buildString {
+            append(baseUrl)
+            append("/fapi/v1/fundingRate?symbol=").append(safeSym)
+            append("&limit=").append(safeLimit)
+            if (startTimeMs != null && startTimeMs > 0L) append("&startTime=").append(startTimeMs)
+            if (endTimeMs != null && endTimeMs > 0L) append("&endTime=").append(endTimeMs)
+        }
+        return BinanceParsers.parseFundingRateHistory(executeGet(url), safeSym)
+    }
+
     /** `/futures/data/topLongShortPositionRatio` using clamped period (`1m -> 5m`). */
     suspend fun fetchTopTraderPositionRatio(
         symbol: String,
         timeframe: ChartTimeframe,
-        limit: Int = 30
+        limit: Int = 30,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null
     ): List<EngineRatioPoint> {
         val safeSym = symbol.trim().uppercase()
         val period = OiSample.clampedBinancePeriod(timeframe)
         val safeLimit = limit.coerceIn(1, 500)
-        val body = executeGet(
-            "$baseUrl/futures/data/topLongShortPositionRatio?symbol=$safeSym&period=$period&limit=$safeLimit"
-        )
-        return BinanceParsers.parseRatioPoints(body)
+        val url = buildString {
+            append(baseUrl)
+            append("/futures/data/topLongShortPositionRatio?symbol=").append(safeSym)
+            append("&period=").append(period)
+            append("&limit=").append(safeLimit)
+            if (startTimeMs != null && startTimeMs > 0L) append("&startTime=").append(startTimeMs)
+            if (endTimeMs != null && endTimeMs > 0L) append("&endTime=").append(endTimeMs)
+        }
+        return BinanceParsers.parseRatioPoints(executeGet(url))
     }
 
     /** `/futures/data/globalLongShortAccountRatio` using clamped period (`1m -> 5m`). */
     suspend fun fetchGlobalLongShortRatio(
         symbol: String,
         timeframe: ChartTimeframe,
-        limit: Int = 30
+        limit: Int = 30,
+        startTimeMs: Long? = null,
+        endTimeMs: Long? = null
     ): List<EngineRatioPoint> {
         val safeSym = symbol.trim().uppercase()
         val period = OiSample.clampedBinancePeriod(timeframe)
         val safeLimit = limit.coerceIn(1, 500)
-        val body = executeGet(
-            "$baseUrl/futures/data/globalLongShortAccountRatio?symbol=$safeSym&period=$period&limit=$safeLimit"
-        )
-        return BinanceParsers.parseRatioPoints(body)
+        val url = buildString {
+            append(baseUrl)
+            append("/futures/data/globalLongShortAccountRatio?symbol=").append(safeSym)
+            append("&period=").append(period)
+            append("&limit=").append(safeLimit)
+            if (startTimeMs != null && startTimeMs > 0L) append("&startTime=").append(startTimeMs)
+            if (endTimeMs != null && endTimeMs > 0L) append("&endTime=").append(endTimeMs)
+        }
+        return BinanceParsers.parseRatioPoints(executeGet(url))
     }
 
     /** `/fapi/v1/ticker/24hr` — 24h price change % and quote volume for `LocalEvaluationInput`. */
