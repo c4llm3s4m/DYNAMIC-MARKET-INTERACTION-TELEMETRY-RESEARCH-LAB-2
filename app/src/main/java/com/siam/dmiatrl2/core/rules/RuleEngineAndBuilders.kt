@@ -5,47 +5,160 @@ import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.math.BigDecimal
-import java.util.UUID
+import java.util.Locale
 import kotlin.math.abs
 
-/**
- * Formats finite doubles cleanly without scientific notation (e.g., `49952.8`, `-0.25`, `0.00012`).
- */
+/** Formats finite doubles cleanly without scientific notation. */
 fun formatPlainNumber(value: Double): String {
     if (!value.isFinite()) return ""
     return BigDecimal.valueOf(value).stripTrailingZeros().toPlainString()
 }
 
-/**
- * Human-friendly compact operator labels used in inline Visual Builder dropdowns.
- */
-fun ConditionOp.displaySymbol(): String = when (this) {
-    ConditionOp.GT -> ">"
-    ConditionOp.GTE -> ">="
-    ConditionOp.LT -> "<"
-    ConditionOp.LTE -> "<="
-    ConditionOp.EQ -> "=="
-    ConditionOp.NEQ -> "!="
-    ConditionOp.BETWEEN -> "BETWEEN"
-    ConditionOp.APPROX_EQ -> "≈"
-    ConditionOp.DELTA_GTE -> "Δ>="
-    ConditionOp.DELTA_LTE -> "Δ<="
-    ConditionOp.IN -> "IN"
+fun NumericOp.displaySymbol(): String = when (this) {
+    NumericOp.GT -> ">"
+    NumericOp.GTE -> ">="
+    NumericOp.LT -> "<"
+    NumericOp.LTE -> "<="
+    NumericOp.EQ -> "=="
+    NumericOp.DELTA_GTE -> "Δ>="
+    NumericOp.DELTA_LTE -> "Δ<="
 }
 
-/** Canonical JSON codec shared by Method 1 (JSON Editor) and SQLite persistence. */
+fun EnumOp.displaySymbol(): String = when (this) {
+    EnumOp.EQ -> "=="
+    EnumOp.NEQ -> "!="
+    EnumOp.BECAME -> "BECAME"
+    EnumOp.CHANGED_FROM_TO -> "FROM→TO"
+}
+
+fun BooleanOp.displaySymbol(): String = when (this) {
+    BooleanOp.IS -> "IS"
+    BooleanOp.BECAME -> "BECAME"
+}
+
+/**
+ * Scanner-compatible JSON codec (`classDiscriminator = "type"`).
+ * Pre-validates raw JSON so unsupported actions (`paper_bot`), unsupported operators
+ * (`NumericOp.NEQ`, `BooleanOp.EQ`/`NEQ`), and non-catalog fields fail loudly.
+ */
 object RuleJsonCodec {
     val json: Json = Json {
-        prettyPrint = true
+        classDiscriminator = "type"
         ignoreUnknownKeys = true
         encodeDefaults = true
+        prettyPrint = true
     }
 
-    fun encode(rule: ResearchRule): String = json.encodeToString(ResearchRule.serializer(), rule)
+    fun encode(rule: TelemetryRule): String = json.encodeToString(TelemetryRule.serializer(), rule)
 
-    fun decode(raw: String): Result<ResearchRule> = runCatching {
-        json.decodeFromString(ResearchRule.serializer(), raw)
+    fun decode(raw: String): Result<TelemetryRule> = runCatching {
+        val root = json.parseToJsonElement(raw)
+        if (root !is JsonObject) throw IllegalArgumentException("Rule JSON must be an object.")
+        preValidateJson(root)
+        json.decodeFromString(TelemetryRule.serializer(), raw)
+    }
+
+    fun encodeMetadata(metadata: ResearchRuleMetadata): String =
+        json.encodeToString(ResearchRuleMetadata.serializer(), metadata)
+
+    fun decodeMetadata(raw: String): Result<ResearchRuleMetadata> = runCatching {
+        json.decodeFromString(ResearchRuleMetadata.serializer(), raw)
+    }
+
+    private fun preValidateJson(root: JsonObject) {
+        // Validate actions strictly (reject PaperBotAction loudly!)
+        val actionsEl = root["actions"]
+        if (actionsEl is JsonArray) {
+            actionsEl.forEachIndexed { idx, el ->
+                val obj = el as? JsonObject ?: return@forEachIndexed
+                val type = obj["type"]?.jsonPrimitive?.content
+                if (type.equals("paper_bot", ignoreCase = true)) {
+                    throw IllegalArgumentException(
+                        "actions[$idx]: PaperBotAction ('paper_bot') is not supported in DMIATRL2."
+                    )
+                }
+                if (type != null && type !in setOf("alert", "record_event", "tag_event")) {
+                    throw IllegalArgumentException(
+                        "actions[$idx]: Unsupported action type '$type'. Allowed: alert, record_event, tag_event."
+                    )
+                }
+            }
+        }
+
+        // Validate conditions strictly (reject NumericOp.NEQ, BooleanOp.EQ/NEQ, non-43 catalog fields)
+        val condObj = root["conditions"] as? JsonObject ?: return
+        checkConditionList(condObj["all"], "conditions.all")
+        checkConditionList(condObj["any"], "conditions.any")
+    }
+
+    private fun checkConditionList(el: JsonElement?, path: String) {
+        val arr = el as? JsonArray ?: return
+        arr.forEachIndexed { idx, item ->
+            val obj = item as? JsonObject ?: throw IllegalArgumentException("$path[$idx] must be a JSON object.")
+            val type = obj["type"]?.jsonPrimitive?.content
+                ?: throw IllegalArgumentException("$path[$idx]: missing discriminator 'type' (numeric/enum/boolean).")
+            val field = obj["field"]?.jsonPrimitive?.content
+                ?: throw IllegalArgumentException("$path[$idx]: missing 'field'.")
+            val op = obj["op"]?.jsonPrimitive?.content
+                ?: throw IllegalArgumentException("$path[$idx]: missing 'op'.")
+
+            when (type) {
+                "numeric" -> {
+                    if (TelemetryFieldCatalog.numericField(field) == null) {
+                        throw IllegalArgumentException(
+                            "$path[$idx]: Unsupported numeric field '$field' (not in Scanner 43-field catalog)."
+                        )
+                    }
+                    if (op == "NEQ") {
+                        throw IllegalArgumentException(
+                            "$path[$idx]: NumericOp.NEQ is not supported in Scanner-parity rules (use LT/GT or EQ)."
+                        )
+                    }
+                    if (NumericOp.entries.none { it.name == op }) {
+                        throw IllegalArgumentException(
+                            "$path[$idx]: Unsupported numeric op '$op'."
+                        )
+                    }
+                }
+                "enum" -> {
+                    if (TelemetryFieldCatalog.enumField(field) == null) {
+                        throw IllegalArgumentException(
+                            "$path[$idx]: Unsupported enum field '$field' (not in Scanner 43-field catalog)."
+                        )
+                    }
+                    if (EnumOp.entries.none { it.name == op }) {
+                        throw IllegalArgumentException(
+                            "$path[$idx]: Unsupported enum op '$op'."
+                        )
+                    }
+                }
+                "boolean" -> {
+                    if (TelemetryFieldCatalog.booleanField(field) == null) {
+                        throw IllegalArgumentException(
+                            "$path[$idx]: Unsupported boolean field '$field' (not in Scanner 43-field catalog)."
+                        )
+                    }
+                    if (op == "EQ" || op == "NEQ") {
+                        throw IllegalArgumentException(
+                            "$path[$idx]: Boolean conditions must use op 'IS' or 'BECAME' (got '$op')."
+                        )
+                    }
+                    if (BooleanOp.entries.none { it.name == op }) {
+                        throw IllegalArgumentException(
+                            "$path[$idx]: Unsupported boolean op '$op'."
+                        )
+                    }
+                }
+                else -> throw IllegalArgumentException(
+                    "$path[$idx]: Unsupported condition type '$type'. Allowed: numeric, enum, boolean."
+                )
+            }
+        }
     }
 }
 
@@ -56,100 +169,130 @@ data class RuleValidationResult(
 )
 
 object RuleValidator {
-    /** Validates a single condition and returns a concise inline error hint or null if valid. */
-    fun validateCondition(c: RuleCondition): String? {
-        val spec = TelemetryFieldCatalog.find(c.fieldId)
-            ?: return "Unsupported or non-catalog field '${c.fieldId}'."
-        if (spec.type != c.fieldType) {
-            return "Field '${c.fieldId}' expects type ${spec.type}, got ${c.fieldType}."
+    fun validateCondition(c: RuleCondition): String? = when (c) {
+        is NumericCondition -> when {
+            !c.value.isFinite() ->
+                "Numeric condition '${c.field.name}' (${c.op.displaySymbol()}) requires a finite value."
+            (c.op == NumericOp.DELTA_GTE || c.op == NumericOp.DELTA_LTE) && c.lookbackScans <= 0 ->
+                "${c.op.name} on '${c.field.name}' requires lookbackScans > 0."
+            c.lookbackScans < 0 ->
+                "lookbackScans on '${c.field.name}' must be >= 0."
+            else -> null
         }
-        return when (c.fieldType) {
-            FieldValueType.NUMBER -> when (c.op) {
-                ConditionOp.BETWEEN -> {
-                    val minV = c.minValue
-                    val maxV = c.maxValue
-                    when {
-                        minV == null || !minV.isFinite() || maxV == null || !maxV.isFinite() ->
-                            "BETWEEN on '${c.fieldId}' requires finite minValue and maxValue."
-                        minV > maxV ->
-                            "BETWEEN on '${c.fieldId}' has min (${formatPlainNumber(minV)}) > max (${formatPlainNumber(maxV)})."
-                        else -> null
-                    }
-                }
-                ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE ->
-                    "Operator ${c.op.name} on '${c.fieldId}' requires lookbackScans delta evaluation, which is not yet implemented."
-                ConditionOp.GT, ConditionOp.GTE, ConditionOp.LT, ConditionOp.LTE,
-                ConditionOp.EQ, ConditionOp.NEQ, ConditionOp.APPROX_EQ -> {
-                    val v = c.numericValue
-                    if (v == null || !v.isFinite()) {
-                        "Condition '${c.fieldId}' (${c.op.displaySymbol()}) requires a finite numericValue."
-                    } else null
-                }
-                ConditionOp.IN -> "Operator IN is only supported for categorical/enum fields."
+        is EnumCondition -> {
+            val opts = TelemetryFieldCatalog.find(c.field.name)?.enumOptions.orEmpty()
+            when {
+                c.value.isBlank() -> "Select a value for '${c.field.name}'."
+                c.op == EnumOp.BECAME && c.lookbackScans <= 0 ->
+                    "BECAME on '${c.field.name}' requires lookbackScans > 0."
+                c.op == EnumOp.CHANGED_FROM_TO && c.lookbackScans <= 0 ->
+                    "CHANGED_FROM_TO on '${c.field.name}' requires lookbackScans > 0."
+                c.op == EnumOp.CHANGED_FROM_TO && c.fromValue.isNullOrBlank() ->
+                    "CHANGED_FROM_TO on '${c.field.name}' requires a non-blank fromValue."
+                opts.isNotEmpty() && c.value !in opts ->
+                    "Unknown enum value '${c.value}' for '${c.field.name}'."
+                c.op == EnumOp.CHANGED_FROM_TO && opts.isNotEmpty() && c.fromValue !in opts ->
+                    "Unknown fromValue '${c.fromValue}' for '${c.field.name}'."
+                else -> null
             }
-            FieldValueType.ENUM -> when (c.op) {
-                ConditionOp.EQ, ConditionOp.NEQ -> {
-                    if (c.enumValue.isNullOrBlank()) "Select a value for '${c.fieldId}'." else null
-                }
-                ConditionOp.IN -> {
-                    val cleaned = c.enumValues.filter { it.isNotBlank() }
-                    if (cleaned.isEmpty()) "Select at least one value for '${c.fieldId}' IN." else null
-                }
-                else -> "Enum field '${c.fieldId}' only supports ==, !=, or IN."
-            }
-            FieldValueType.BOOLEAN -> when (c.op) {
-                ConditionOp.EQ, ConditionOp.NEQ -> {
-                    if (c.booleanValue == null) "Boolean condition '${c.fieldId}' requires true or false." else null
-                }
-                else -> "Boolean field '${c.fieldId}' only supports == / !=."
-            }
+        }
+        is BooleanCondition -> when {
+            c.op == BooleanOp.BECAME && c.lookbackScans <= 0 ->
+                "BECAME on '${c.field.name}' requires lookbackScans > 0."
+            else -> null
         }
     }
 
-    fun validate(rule: ResearchRule): RuleValidationResult {
+    fun validate(rule: TelemetryRule): RuleValidationResult {
         val errors = ArrayList<String>()
         val warnings = ArrayList<String>()
 
         if (rule.name.isBlank()) errors.add("Rule name must not be blank.")
         if (rule.cooldownScans < 0) errors.add("cooldownScans must be >= 0.")
-        if (rule.trackOutcomeMinutes <= 0) errors.add("trackOutcomeMinutes must be > 0.")
-        if (rule.minMatchPct !in 1..100) errors.add("minMatchPct must be between 1 and 100.")
 
-        val enabledConditions = rule.groups.flatMap { it.conditions }.filter { it.enabled }
-        if (enabledConditions.isEmpty()) {
-            errors.add("At least one enabled condition is required.")
+        val tf = rule.timeframeFilter?.trim()
+        if (!tf.isNullOrEmpty() && rule.resolvedTimeframeScope() == null) {
+            errors.add("Unsupported timeframeFilter '$tf'.")
         }
 
-        for (grp in rule.groups) {
-            for (c in grp.conditions) {
-                if (!c.enabled) continue
-                validateCondition(c)?.let { errors.add(it) }
+        val totalConditions = rule.conditions.all.size + rule.conditions.any.size
+        if (totalConditions == 0) {
+            errors.add("Add at least one condition in ALL or ANY before saving.")
+        }
+
+        for (c in rule.conditions.all) {
+            validateCondition(c)?.let(errors::add)
+        }
+        for (c in rule.conditions.any) {
+            validateCondition(c)?.let(errors::add)
+        }
+
+        if (rule.actions.isEmpty()) {
+            warnings.add("No actions configured — rule will match silently without recording events.")
+        }
+        for (a in rule.actions) {
+            when (a) {
+                is AlertAction -> if (a.title.isBlank()) errors.add("AlertAction title must not be blank.")
+                is RecordEventAction -> {
+                    if (a.tag.isBlank()) errors.add("RecordEventAction tag must not be blank.")
+                    if (a.includeHistoryScans < 0) errors.add("RecordEventAction includeHistoryScans must be >= 0.")
+                    if (a.preTriggerScans != null && a.preTriggerScans < 0) errors.add("preTriggerScans must be >= 0.")
+                    if (a.postTriggerScans != null && a.postTriggerScans < 0) errors.add("postTriggerScans must be >= 0.")
+                }
+                is TagEventAction -> {
+                    if (a.tag.isBlank()) errors.add("TagEventAction tag must not be blank.")
+                    if (a.trackOutcomeMinutes <= 0) errors.add("TagEventAction trackOutcomeMinutes must be > 0.")
+                    if (a.postTriggerScans != null && a.postTriggerScans < 0) errors.add("postTriggerScans must be >= 0.")
+                }
             }
-        }
-
-        if (enabledConditions.size > 40) {
-            warnings.add("Large condition count (${enabledConditions.size}); consider pruning weak filters.")
         }
 
         return RuleValidationResult(errors.isEmpty(), errors, warnings)
     }
 }
 
-/**
- * Method 3 (Telemetry-Based Creation) helper.
- * Auto-loads every available rule-compatible measurement grouped by [TelemetryCategory]
- * and ALWAYS outputs a **disabled** canonical [ResearchRule] (`enabled = false`).
- */
-object TelemetryToRuleBuilder {
+// ---------------------------------------------------------------------------
+// Lean opt-in capture picker & draft builder (0 checked by default!)
+// ---------------------------------------------------------------------------
 
-    fun buildDraftFromSnapshot(
+data class LeanCaptureCandidate(
+    val spec: TelemetryFieldSpec,
+    val available: Boolean,
+    val numericValue: Double? = null,
+    val enumValue: String? = null,
+    val booleanValue: Boolean? = null,
+    val missingReason: String? = null
+) {
+    val displayValue: String
+        get() = when {
+            !available -> "Missing"
+            spec.type == FieldValueType.NUMBER -> numericValue?.let { formatCompactNumber(it) } ?: "Missing"
+            spec.type == FieldValueType.ENUM -> enumValue ?: "Missing"
+            spec.type == FieldValueType.BOOLEAN -> booleanValue?.toString() ?: "Missing"
+            else -> "Missing"
+        }
+}
+
+data class LeanCaptureSession(
+    val symbol: String,
+    val timeframe: ChartTimeframe?,
+    val provenance: ObservationProvenance,
+    val sourceObservationId: String?,
+    val relativeStepLabel: String?,
+    val referenceTimestampMs: Long?,
+    val defaultName: String,
+    val candidates: List<LeanCaptureCandidate>,
+    val missingFields: List<String>
+)
+
+object LeanTelemetryDraftBuilder {
+
+    fun sessionFromSnapshot(
         snapshot: TelemetrySnapshot,
-        direction: RuleDirection = RuleDirection.NEUTRAL,
-        name: String? = null,
-        nowMs: Long = System.currentTimeMillis()
-    ): ResearchRule {
+        name: String? = null
+    ): LeanCaptureSession {
         val tf = ChartTimeframe.entries.firstOrNull { it.apiValue.equals(snapshot.timeframe, ignoreCase = true) }
-        return buildDraft(
+        return buildSession(
             symbol = snapshot.symbol,
             timeframe = tf,
             provenance = snapshot.provenance,
@@ -159,27 +302,23 @@ object TelemetryToRuleBuilder {
             numericValues = snapshot.numericValues,
             enumValues = snapshot.enumValues,
             booleanValues = snapshot.booleanValues,
-            direction = direction,
-            name = name ?: "${snapshot.symbol} ${snapshot.timeframe} Draft",
-            nowMs = nowMs
+            defaultName = name ?: "${snapshot.symbol} ${snapshot.timeframe} Draft"
         )
     }
 
-    fun buildDraftFromTrajectoryPoint(
+    fun sessionFromTrajectoryPoint(
         point: TrajectoryPoint,
         symbol: String,
         timeframe: ChartTimeframe,
         eventId: String,
-        direction: RuleDirection = RuleDirection.NEUTRAL,
-        name: String? = null,
-        nowMs: Long = System.currentTimeMillis()
-    ): ResearchRule {
+        name: String? = null
+    ): LeanCaptureSession {
         val stepLabel = when {
             point.stepOffset == 0 -> "t0"
             point.stepOffset > 0 -> "t+${point.stepOffset}"
             else -> "t${point.stepOffset}"
         }
-        return buildDraft(
+        return buildSession(
             symbol = symbol,
             timeframe = timeframe,
             provenance = point.provenance,
@@ -189,13 +328,11 @@ object TelemetryToRuleBuilder {
             numericValues = point.numericValues,
             enumValues = point.enumValues,
             booleanValues = point.booleanValues,
-            direction = direction,
-            name = name ?: "$symbol ${timeframe.label} ($stepLabel) Draft",
-            nowMs = nowMs
+            defaultName = name ?: "$symbol ${timeframe.label} ($stepLabel) Draft"
         )
     }
 
-    fun buildDraft(
+    fun buildSession(
         symbol: String,
         timeframe: ChartTimeframe?,
         provenance: ObservationProvenance,
@@ -205,101 +342,161 @@ object TelemetryToRuleBuilder {
         numericValues: Map<String, Double>,
         enumValues: Map<String, String>,
         booleanValues: Map<String, Boolean>,
-        direction: RuleDirection,
-        name: String,
-        nowMs: Long = System.currentTimeMillis()
-    ): ResearchRule {
-        val groupedConditions = LinkedHashMap<TelemetryCategory, MutableList<RuleCondition>>()
+        defaultName: String
+    ): LeanCaptureSession {
+        val candidates = ArrayList<LeanCaptureCandidate>(TelemetryFieldCatalog.PICKER_FIELDS.size)
+        val missing = ArrayList<String>()
 
-        for (spec in TelemetryFieldCatalog.ALL) {
-            val defaultEnabled = spec.id !in TelemetryFieldCatalog.DEFAULT_DISABLED_IN_METHOD3
-            val condition = when (spec.type) {
+        for (spec in TelemetryFieldCatalog.PICKER_FIELDS) {
+            when (spec.type) {
                 FieldValueType.NUMBER -> {
-                    val v = numericValues[spec.id]
-                    if (v != null && v.isFinite()) {
-                        val (lo, hi) = TelemetryFieldCatalog.defaultBandFor(spec.id, v)
-                        RuleCondition(
-                            id = "c-${spec.id.lowercase()}",
-                            fieldId = spec.id,
-                            fieldType = FieldValueType.NUMBER,
-                            op = ConditionOp.BETWEEN,
-                            enabled = defaultEnabled,
-                            numericValue = v,
-                            minValue = lo,
-                            maxValue = hi
-                        )
-                    } else null
+                    val v = numericValues[spec.id]?.takeIf { it.isFinite() }
+                    if (v != null) {
+                        candidates.add(LeanCaptureCandidate(spec, available = true, numericValue = v))
+                    } else {
+                        candidates.add(LeanCaptureCandidate(spec, available = false, missingReason = "Unavailable"))
+                        missing.add(spec.id)
+                    }
                 }
                 FieldValueType.ENUM -> {
                     val v = enumValues[spec.id]?.takeIf { it.isNotBlank() }
                     if (v != null) {
-                        RuleCondition(
-                            id = "c-${spec.id.lowercase()}",
-                            fieldId = spec.id,
-                            fieldType = FieldValueType.ENUM,
-                            op = ConditionOp.EQ,
-                            enabled = defaultEnabled,
-                            enumValue = v
-                        )
-                    } else null
+                        candidates.add(LeanCaptureCandidate(spec, available = true, enumValue = v))
+                    } else {
+                        candidates.add(LeanCaptureCandidate(spec, available = false, missingReason = "Unavailable"))
+                        missing.add(spec.id)
+                    }
                 }
                 FieldValueType.BOOLEAN -> {
                     val v = booleanValues[spec.id]
                     if (v != null) {
-                        RuleCondition(
-                            id = "c-${spec.id.lowercase()}",
-                            fieldId = spec.id,
-                            fieldType = FieldValueType.BOOLEAN,
-                            op = ConditionOp.EQ,
-                            enabled = defaultEnabled,
-                            booleanValue = v
+                        candidates.add(LeanCaptureCandidate(spec, available = true, booleanValue = v))
+                    } else {
+                        candidates.add(LeanCaptureCandidate(spec, available = false, missingReason = "Unavailable"))
+                        missing.add(spec.id)
+                    }
+                }
+            }
+        }
+        return LeanCaptureSession(
+            symbol = symbol,
+            timeframe = timeframe,
+            provenance = provenance,
+            sourceObservationId = sourceObservationId,
+            relativeStepLabel = relativeStepLabel,
+            referenceTimestampMs = referenceTimestampMs,
+            defaultName = defaultName,
+            candidates = candidates,
+            missingFields = missing
+        )
+    }
+
+    /**
+     * Resolves the lean 1-tap preset field IDs strictly among **available** fields in [session].
+     * Missing fields are never selected or coerced to `0.0`.
+     */
+    fun presetFieldIds(preset: LeanRulePreset, session: LeanCaptureSession): Set<String> {
+        val availableById = session.candidates.filter { it.available }.associateBy { it.spec.id }
+        val desired = when (preset) {
+            LeanRulePreset.CORE_V5 -> TelemetryFieldCatalog.CORE_V5_PRESET_IDS
+            LeanRulePreset.OI_FLOW -> TelemetryFieldCatalog.OI_FLOW_PRESET_IDS
+            LeanRulePreset.STAGE_TRAPS -> buildList {
+                add("CONFIRMED_STAGE")
+                add("INTENT")
+                add("TRADEABILITY_TIER")
+                if (availableById["LONG_TRAP"]?.booleanValue == true) {
+                    add("LONG_TRAP")
+                } else if (availableById["SHORT_TRAP"]?.booleanValue == true) {
+                    add("SHORT_TRAP")
+                }
+                if (availableById["SQUEEZE_RISK"]?.booleanValue == true) {
+                    add("SQUEEZE_RISK")
+                }
+            }
+        }
+        return desired.filterTo(LinkedHashSet()) { it in availableById }
+    }
+
+    /** Materializes ONLY [checkedFieldIds] into a disabled Scanner-compatible [ResearchRuleRecord]. */
+    fun buildRuleRecord(
+        session: LeanCaptureSession,
+        checkedFieldIds: Set<String>,
+        direction: RuleDirection = RuleDirection.NEUTRAL,
+        name: String = session.defaultName,
+        ruleId: String = "rule-${java.util.UUID.randomUUID().toString().take(8)}",
+        nowMs: Long = System.currentTimeMillis()
+    ): ResearchRuleRecord {
+        val allConditions = ArrayList<RuleCondition>()
+        for (cand in session.candidates) {
+            if (!cand.available || cand.spec.id !in checkedFieldIds) continue
+            val cond: RuleCondition? = when (cand.spec.type) {
+                FieldValueType.NUMBER -> {
+                    val f = TelemetryFieldCatalog.numericField(cand.spec.id)
+                    val v = cand.numericValue
+                    if (f != null && v != null && v.isFinite()) {
+                        NumericCondition(
+                            field = f,
+                            op = if (v >= 0.0) NumericOp.GTE else NumericOp.LTE,
+                            value = v,
+                            lookbackScans = 0
                         )
                     } else null
                 }
+                FieldValueType.ENUM -> {
+                    val f = TelemetryFieldCatalog.enumField(cand.spec.id)
+                    val v = cand.enumValue
+                    if (f != null && !v.isNullOrBlank()) {
+                        EnumCondition(field = f, op = EnumOp.EQ, value = v, lookbackScans = 1)
+                    } else null
+                }
+                FieldValueType.BOOLEAN -> {
+                    val f = TelemetryFieldCatalog.booleanField(cand.spec.id)
+                    val v = cand.booleanValue
+                    if (f != null && v != null) {
+                        BooleanCondition(field = f, op = BooleanOp.IS, value = v, lookbackScans = 1)
+                    } else null
+                }
             }
-            if (condition != null) {
-                groupedConditions.getOrPut(spec.category) { ArrayList() }.add(condition)
-            }
+            if (cond != null) allConditions.add(cond)
         }
 
-        val groups = groupedConditions.entries.map { (cat, conds) ->
-            RuleConditionGroup(
-                id = "grp-${cat.name.lowercase()}",
-                logic = RuleLogicOp.AND,
-                conditions = conds
-            )
-        }
-
-        return ResearchRule(
-            id = "rule-${UUID.randomUUID().toString().take(8)}",
+        val tag = name.uppercase(Locale.US).replace(Regex("[^A-Z0-9_]+"), "_").trim('_').take(24).ifBlank { "RESEARCH" }
+        val rule = TelemetryRule(
+            id = ruleId,
             name = name,
+            enabled = false,
+            timeframeFilter = session.timeframe?.apiValue,
+            cooldownScans = 3,
+            conditions = ConditionGroup(all = allConditions, any = emptyList()),
+            actions = listOf(
+                RecordEventAction(tag = tag, includeHistoryScans = 10),
+                TagEventAction(tag = tag, trackOutcomeMinutes = 60)
+            )
+        )
+        val metadata = ResearchRuleMetadata(
             revision = 1,
-            enabled = false, // INVARIANT: Method 3 ALWAYS saves DISABLED by default
             direction = direction,
             authoringPath = AuthoringPath.TELEMETRY_SELECTION,
-            // Default to All Symbols (null) so rules seeded from one candle test cross-symbol immediately;
-            // the originating candle's symbol is preserved in provenance.
-            symbolScope = null,
-            timeframeScope = timeframe,
-            rootLogic = RuleLogicOp.AND,
-            matchMode = RuleMatchMode.EXACT,
-            minMatchPct = ResearchRule.DEFAULT_MIN_MATCH_PCT,
-            groups = groups,
+            symbolScope = null, // All Symbols default — originating symbol preserved in provenance
             provenance = RuleProvenance(
-                source = provenance,
-                sourceObservationId = sourceObservationId,
-                relativeStepLabel = relativeStepLabel,
-                referenceTimestampMs = referenceTimestampMs,
-                symbol = symbol.takeIf { it.isNotBlank() },
-                timeframe = timeframe
+                source = session.provenance,
+                sourceObservationId = session.sourceObservationId,
+                relativeStepLabel = session.relativeStepLabel,
+                referenceTimestampMs = session.referenceTimestampMs,
+                symbol = session.symbol.takeIf { it.isNotBlank() },
+                timeframe = session.timeframe
             ),
             createdAtMs = nowMs,
             updatedAtMs = nowMs
         )
+        return ResearchRuleRecord(rule = rule, metadata = metadata)
     }
 }
 
-/** Deterministic evaluator over a single [TelemetrySnapshot] with honest missing-field semantics. */
+// ---------------------------------------------------------------------------
+// Scanner-parity evaluator over chronological historySnapshots
+// ---------------------------------------------------------------------------
+
 object ResearchRuleEvaluator {
 
     data class EvaluationResult(
@@ -307,158 +504,204 @@ object ResearchRuleEvaluator {
         val evaluatedConditions: Int,
         val matchedConditions: Int,
         val missingFields: List<String>,
-        val matchMode: RuleMatchMode = RuleMatchMode.EXACT,
-        val matchPct: Double = 0.0,
         val passedConditions: List<String> = emptyList(),
         val failedConditions: List<String> = emptyList()
     )
 
-    fun evaluate(rule: ResearchRule, snapshot: TelemetrySnapshot, approxTolerancePct: Double = 0.05): EvaluationResult {
-        if (!rule.enabled) return EvaluationResult(false, 0, 0, emptyList(), matchMode = rule.matchMode)
-        if (!rule.symbolScope.isNullOrBlank() && !snapshot.symbol.equals(rule.symbolScope, ignoreCase = true)) {
-            return EvaluationResult(false, 0, 0, emptyList(), matchMode = rule.matchMode)
+    fun evaluate(
+        record: ResearchRuleRecord,
+        snapshot: TelemetrySnapshot
+    ): EvaluationResult = evaluate(record.rule, listOf(snapshot), record.symbolScope)
+
+    fun evaluate(
+        record: ResearchRuleRecord,
+        historySnapshots: List<TelemetrySnapshot>
+    ): EvaluationResult = evaluate(record.rule, historySnapshots, record.symbolScope)
+
+    fun evaluate(
+        rule: TelemetryRule,
+        snapshot: TelemetrySnapshot,
+        symbolScope: String? = null
+    ): EvaluationResult = evaluate(rule, listOf(snapshot), symbolScope)
+
+    /**
+     * Exact Scanner `RuleEvaluator` semantics over chronological [historySnapshots]
+     * (where `historySnapshots.last()` is the current bar and `historySnapshots[size - 1 - k]`
+     * is `k` bars earlier). Missing fields or insufficient lookback return `null` -> fail.
+     */
+    fun evaluate(
+        rule: TelemetryRule,
+        historySnapshots: List<TelemetrySnapshot>,
+        symbolScope: String? = null
+    ): EvaluationResult {
+        if (!rule.enabled || historySnapshots.isEmpty()) {
+            return EvaluationResult(false, 0, 0, emptyList())
         }
-        if (rule.timeframeScope != null && !snapshot.timeframe.equals(rule.timeframeScope.apiValue, ignoreCase = true)) {
-            return EvaluationResult(false, 0, 0, emptyList(), matchMode = rule.matchMode)
+        val current = historySnapshots.last()
+        if (!symbolScope.isNullOrBlank() && !current.symbol.equals(symbolScope, ignoreCase = true)) {
+            return EvaluationResult(false, 0, 0, emptyList())
+        }
+        val tfScope = rule.resolvedTimeframeScope()
+        if (tfScope != null && !current.timeframe.equals(tfScope.apiValue, ignoreCase = true)) {
+            return EvaluationResult(false, 0, 0, emptyList())
+        }
+
+        val allConds = rule.conditions.all
+        val anyConds = rule.conditions.any
+        if (allConds.isEmpty() && anyConds.isEmpty()) {
+            return EvaluationResult(false, 0, 0, emptyList())
         }
 
         val missing = ArrayList<String>()
-        val passedLabels = ArrayList<String>()
-        val failedLabels = ArrayList<String>()
+        val passed = ArrayList<String>()
+        val failed = ArrayList<String>()
         var evalCount = 0
         var matchCount = 0
-        val groupResults = ArrayList<Boolean>()
 
-        for (grp in rule.groups) {
-            val active = grp.conditions.filter { it.enabled }
-            if (active.isEmpty()) continue
-            val results = active.map { c ->
-                evalCount++
-                val r = evalCondition(c, snapshot, approxTolerancePct)
-                if (r == null) {
-                    missing.add(c.fieldId)
-                    false
-                } else {
-                    if (r) {
-                        matchCount++
-                        passedLabels.add(describeCondition(c, snapshot, true))
-                    } else {
-                        failedLabels.add(describeCondition(c, snapshot, false))
-                    }
-                    r
-                }
+        var allOk = true
+        for (c in allConds) {
+            evalCount++
+            val res = evalCondition(c, historySnapshots)
+            if (res == null) {
+                missing.add(c.fieldId)
+                allOk = false
+                failed.add("${c.fieldId} (missing/lookback)")
+            } else if (res.first) {
+                matchCount++
+                passed.add(res.second)
+            } else {
+                allOk = false
+                failed.add(res.second)
             }
-            groupResults.add(
-                if (grp.logic == RuleLogicOp.AND) results.all { it } else results.any { it }
-            )
         }
 
-        // Missing fields ALWAYS remain in the denominator as NOT satisfied (never boost similarity %).
-        val pct = if (evalCount > 0) (matchCount * 100.0) / evalCount else 0.0
-        val matched = when (rule.matchMode) {
-            RuleMatchMode.EXACT -> {
-                if (groupResults.isEmpty()) false
-                else if (rule.rootLogic == RuleLogicOp.AND) groupResults.all { it }
-                else groupResults.any { it }
+        val anyOk = if (anyConds.isEmpty()) {
+            true
+        } else {
+            var hit = false
+            for (c in anyConds) {
+                evalCount++
+                val res = evalCondition(c, historySnapshots)
+                if (res == null) {
+                    missing.add(c.fieldId)
+                    failed.add("${c.fieldId} (missing/lookback)")
+                } else if (res.first) {
+                    matchCount++
+                    hit = true
+                    passed.add(res.second)
+                } else {
+                    failed.add(res.second)
+                }
             }
-            RuleMatchMode.SIMILARITY -> {
-                evalCount > 0 && pct >= rule.minMatchPct.coerceIn(1, 100)
-            }
+            hit
         }
 
         return EvaluationResult(
-            matched = matched,
+            matched = allOk && anyOk,
             evaluatedConditions = evalCount,
             matchedConditions = matchCount,
             missingFields = missing.distinct(),
-            matchMode = rule.matchMode,
-            matchPct = pct,
-            passedConditions = passedLabels,
-            failedConditions = failedLabels
+            passedConditions = passed,
+            failedConditions = failed
         )
     }
 
-    private fun describeCondition(c: RuleCondition, s: TelemetrySnapshot, passed: Boolean): String = when (c.fieldType) {
-        FieldValueType.NUMBER -> {
-            val actual = s.numericValues[c.fieldId]?.let { formatCompact(it) } ?: "null"
-            if (c.op == ConditionOp.BETWEEN) {
-                val lo = c.minValue?.let { formatCompact(it) } ?: "?"
-                val hi = c.maxValue?.let { formatCompact(it) } ?: "?"
-                "${c.fieldId}=$actual ${if (passed) "in" else "out"} [$lo,$hi]"
-            } else {
-                val tgt = c.numericValue?.let { formatCompact(it) } ?: "?"
-                "${c.fieldId}=$actual ${c.op.displaySymbol()} $tgt"
+    private fun evalCondition(c: RuleCondition, history: List<TelemetrySnapshot>): Pair<Boolean, String>? =
+        when (c) {
+            is NumericCondition -> evalNumeric(c, history)
+            is EnumCondition -> evalEnum(c, history)
+            is BooleanCondition -> evalBoolean(c, history)
+        }
+
+    private fun evalNumeric(c: NumericCondition, history: List<TelemetrySnapshot>): Pair<Boolean, String>? {
+        val current = history.last()
+        val curVal = current.numericValues[c.field.name]?.takeIf { it.isFinite() } ?: return null
+        if (!c.value.isFinite()) return null
+
+        return when (c.op) {
+            NumericOp.DELTA_GTE, NumericOp.DELTA_LTE -> {
+                if (c.lookbackScans <= 0) return null
+                val past = snapshotAt(history, c.lookbackScans) ?: return null
+                val pastVal = past.numericValues[c.field.name]?.takeIf { it.isFinite() } ?: return null
+                val delta = curVal - pastVal
+                val ok = if (c.op == NumericOp.DELTA_GTE) delta >= c.value else delta <= c.value
+                ok to "${c.field.name} Δ(${c.lookbackScans}b)=${formatCompactNumber(delta)} ${c.op.displaySymbol()} ${formatCompactNumber(c.value)}"
             }
-        }
-        FieldValueType.ENUM -> {
-            val actual = s.enumValues[c.fieldId] ?: "null"
-            val tgt = if (c.op == ConditionOp.IN) c.enumValues.joinToString("|") else c.enumValue.orEmpty()
-            "${c.fieldId}=$actual ${c.op.displaySymbol()} $tgt"
-        }
-        FieldValueType.BOOLEAN -> {
-            val actual = s.booleanValues[c.fieldId]?.toString() ?: "null"
-            "${c.fieldId}=$actual ${c.op.displaySymbol()} ${c.booleanValue}"
+            else -> {
+                val target = snapshotAt(history, c.lookbackScans.coerceAtLeast(0)) ?: return null
+                val valToCheck = target.numericValues[c.field.name]?.takeIf { it.isFinite() } ?: return null
+                val ok = when (c.op) {
+                    NumericOp.GT -> valToCheck > c.value
+                    NumericOp.GTE -> valToCheck >= c.value
+                    NumericOp.LT -> valToCheck < c.value
+                    NumericOp.LTE -> valToCheck <= c.value
+                    NumericOp.EQ -> abs(valToCheck - c.value) <= 1e-9
+                    NumericOp.DELTA_GTE, NumericOp.DELTA_LTE -> return null
+                }
+                ok to "${c.field.name}=${formatCompactNumber(valToCheck)} ${c.op.displaySymbol()} ${formatCompactNumber(c.value)}"
+            }
         }
     }
 
-    private fun formatCompact(v: Double): String {
-        if (!v.isFinite()) return "?"
-        val av = abs(v)
-        return when {
-            av >= 100.0 -> String.format(java.util.Locale.US, "%.1f", v)
-            av >= 1.0 -> String.format(java.util.Locale.US, "%.2f", v)
-            av >= 0.01 -> String.format(java.util.Locale.US, "%.4f", v)
-            else -> formatPlainNumber(v)
+    private fun evalEnum(c: EnumCondition, history: List<TelemetrySnapshot>): Pair<Boolean, String>? {
+        val curVal = history.last().enumValues[c.field.name]?.takeIf { it.isNotBlank() } ?: return null
+        return when (c.op) {
+            EnumOp.EQ -> {
+                val ok = curVal.equals(c.value, ignoreCase = true)
+                ok to "${c.field.name}=$curVal == ${c.value}"
+            }
+            EnumOp.NEQ -> {
+                val ok = !curVal.equals(c.value, ignoreCase = true)
+                ok to "${c.field.name}=$curVal != ${c.value}"
+            }
+            EnumOp.BECAME -> {
+                if (c.lookbackScans <= 0) return null
+                val past = snapshotAt(history, c.lookbackScans) ?: return null
+                val pastVal = past.enumValues[c.field.name]?.takeIf { it.isNotBlank() } ?: return null
+                val ok = curVal.equals(c.value, ignoreCase = true) && !pastVal.equals(c.value, ignoreCase = true)
+                ok to "${c.field.name}: $pastVal→$curVal (became ${c.value})"
+            }
+            EnumOp.CHANGED_FROM_TO -> {
+                val from = c.fromValue?.takeIf { it.isNotBlank() } ?: return null
+                if (c.lookbackScans <= 0) return null
+                val past = snapshotAt(history, c.lookbackScans) ?: return null
+                val pastVal = past.enumValues[c.field.name]?.takeIf { it.isNotBlank() } ?: return null
+                val ok = pastVal.equals(from, ignoreCase = true) && curVal.equals(c.value, ignoreCase = true)
+                ok to "${c.field.name}: $pastVal→$curVal (want $from→${c.value})"
+            }
         }
     }
 
-    private fun evalCondition(c: RuleCondition, s: TelemetrySnapshot, tolPct: Double): Boolean? {
-        return when (c.fieldType) {
-            FieldValueType.NUMBER -> {
-                val actual = s.numericValues[c.fieldId] ?: return null
-                if (!actual.isFinite()) return null
-                when (c.op) {
-                    ConditionOp.GT -> c.numericValue?.let { actual > it }
-                    ConditionOp.GTE -> c.numericValue?.let { actual >= it }
-                    ConditionOp.LT -> c.numericValue?.let { actual < it }
-                    ConditionOp.LTE -> c.numericValue?.let { actual <= it }
-                    ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE -> null // Never silently compare raw levels as deltas
-                    ConditionOp.EQ -> c.numericValue?.let { abs(actual - it) <= 1e-9 }
-                    ConditionOp.NEQ -> c.numericValue?.let { abs(actual - it) > 1e-9 }
-                    ConditionOp.BETWEEN -> {
-                        val lo = c.minValue ?: return null
-                        val hi = c.maxValue ?: return null
-                        actual in lo..hi
-                    }
-                    ConditionOp.APPROX_EQ -> {
-                        val target = c.numericValue ?: return null
-                        val tol = maxOf(abs(target) * tolPct, 1e-6)
-                        abs(actual - target) <= tol
-                    }
-                    ConditionOp.IN -> null
-                }
+    private fun evalBoolean(c: BooleanCondition, history: List<TelemetrySnapshot>): Pair<Boolean, String>? {
+        val curVal = history.last().booleanValues[c.field.name] ?: return null
+        return when (c.op) {
+            BooleanOp.IS -> {
+                val ok = curVal == c.value
+                ok to "${c.field.name}=$curVal IS ${c.value}"
             }
-            FieldValueType.ENUM -> {
-                val actual = s.enumValues[c.fieldId] ?: return null
-                when (c.op) {
-                    ConditionOp.EQ -> c.enumValue?.let { actual.equals(it, ignoreCase = true) }
-                    ConditionOp.NEQ -> c.enumValue?.let { !actual.equals(it, ignoreCase = true) }
-                    ConditionOp.IN -> {
-                        val set = c.enumValues.filter { it.isNotBlank() }
-                        if (set.isEmpty()) null else set.any { actual.equals(it, ignoreCase = true) }
-                    }
-                    else -> null
-                }
-            }
-            FieldValueType.BOOLEAN -> {
-                val actual = s.booleanValues[c.fieldId] ?: return null
-                val target = c.booleanValue ?: return null
-                when (c.op) {
-                    ConditionOp.EQ -> actual == target
-                    ConditionOp.NEQ -> actual != target
-                    else -> null
-                }
+            BooleanOp.BECAME -> {
+                if (c.lookbackScans <= 0) return null
+                val past = snapshotAt(history, c.lookbackScans) ?: return null
+                val pastVal = past.booleanValues[c.field.name] ?: return null
+                val ok = curVal == c.value && pastVal != c.value
+                ok to "${c.field.name}: $pastVal→$curVal (became ${c.value})"
             }
         }
+    }
+
+    private fun snapshotAt(history: List<TelemetrySnapshot>, lookbackScans: Int): TelemetrySnapshot? {
+        if (lookbackScans < 0 || lookbackScans >= history.size) return null
+        return history[history.size - 1 - lookbackScans]
+    }
+}
+
+internal fun formatCompactNumber(v: Double): String {
+    if (!v.isFinite()) return "?"
+    val av = abs(v)
+    return when {
+        av >= 100.0 -> String.format(Locale.US, "%.1f", v)
+        av >= 1.0 -> String.format(Locale.US, "%.2f", v)
+        av >= 0.01 -> String.format(Locale.US, "%.4f", v)
+        else -> formatPlainNumber(v)
     }
 }

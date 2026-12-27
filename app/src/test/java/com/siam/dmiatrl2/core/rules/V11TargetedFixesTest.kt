@@ -160,56 +160,59 @@ class V11TargetedFixesTest {
     @Test
     fun authoringPathPreservedAcrossJsonAndVisualRoundTrips() {
         val snap = sampleSnapshot()
-        val telemetryDraft = TelemetryToRuleBuilder.buildDraftFromSnapshot(
-            snapshot = snap,
+        val session = LeanTelemetryDraftBuilder.sessionFromSnapshot(snap)
+        val telemetryDraft = LeanTelemetryDraftBuilder.buildRuleRecord(
+            session = session,
+            checkedFieldIds = LeanTelemetryDraftBuilder.presetFieldIds(LeanRulePreset.CORE_V5, session),
             direction = RuleDirection.BEARISH
         )
         assertEquals(AuthoringPath.TELEMETRY_SELECTION, telemetryDraft.authoringPath)
         assertFalse(telemetryDraft.enabled)
 
-        // Simulate editing in JSON tab where JSON text changed authoringPath to JSON_EDITOR
-        val encoded = RuleJsonCodec.encode(telemetryDraft.copy(authoringPath = AuthoringPath.JSON_EDITOR))
+        // Round-trip pure Scanner TelemetryRule JSON — no local metadata leaks
+        val encoded = RuleJsonCodec.encode(telemetryDraft.rule)
         val decoded = RuleJsonCodec.decode(encoded).getOrThrow()
         val preservedFromDraft = resolveAuthoringPathOnSave(
-            decoded = decoded,
-            currentDraft = telemetryDraft,
+            fallbackPath = AuthoringPath.JSON_EDITOR,
+            draftId = telemetryDraft.id,
+            savedId = decoded.id,
+            draftPath = telemetryDraft.authoringPath,
             existingRule = null
         )
         assertEquals(AuthoringPath.TELEMETRY_SELECTION, preservedFromDraft)
-        assertEquals(telemetryDraft.provenance, decoded.provenance)
-        assertEquals(RuleDirection.BEARISH, decoded.direction)
+        assertEquals(RuleDirection.BEARISH, telemetryDraft.direction)
         assertFalse(decoded.enabled)
 
         // Existing saved TELEMETRY_SELECTION rule edited in JSON tab still keeps TELEMETRY_SELECTION
         val preservedFromExisting = resolveAuthoringPathOnSave(
-            decoded = decoded.copy(revision = 2),
-            currentDraft = decoded.copy(authoringPath = AuthoringPath.VISUAL_BUILDER),
+            fallbackPath = AuthoringPath.JSON_EDITOR,
+            draftId = decoded.id,
+            savedId = decoded.id,
+            draftPath = AuthoringPath.VISUAL_BUILDER,
             existingRule = telemetryDraft
         )
         assertEquals(AuthoringPath.TELEMETRY_SELECTION, preservedFromExisting)
 
         // New JSON rule retains JSON_EDITOR
-        val newJsonRule = ResearchRule(
-            id = "rule-json-new",
-            name = "New JSON",
-            authoringPath = AuthoringPath.JSON_EDITOR
-        )
         assertEquals(
             AuthoringPath.JSON_EDITOR,
-            resolveAuthoringPathOnSave(newJsonRule, newJsonRule, existingRule = null)
+            resolveAuthoringPathOnSave(
+                fallbackPath = AuthoringPath.JSON_EDITOR,
+                draftId = "rule-json-new",
+                savedId = "rule-json-new",
+                draftPath = AuthoringPath.JSON_EDITOR,
+                existingRule = null
+            )
         )
 
         // New Visual Builder rule retains VISUAL_BUILDER even after switching to JSON editor and saving
-        val newVisualRule = ResearchRule(
-            id = "rule-visual-new",
-            name = "New Visual",
-            authoringPath = AuthoringPath.VISUAL_BUILDER
-        )
         assertEquals(
             AuthoringPath.VISUAL_BUILDER,
             resolveAuthoringPathOnSave(
-                decoded = newVisualRule.copy(authoringPath = AuthoringPath.JSON_EDITOR),
-                currentDraft = newVisualRule,
+                fallbackPath = AuthoringPath.JSON_EDITOR,
+                draftId = "rule-visual-new",
+                savedId = "rule-visual-new",
+                draftPath = AuthoringPath.VISUAL_BUILDER,
                 existingRule = null
             )
         )
@@ -219,6 +222,6 @@ class V11TargetedFixesTest {
     fun evaluationSourceLabelsUseStandaloneTerminology() {
         assertEquals("Local Engine Snapshots", EvaluationSource.LIVE_SNAPSHOTS.label)
         assertFalse(EvaluationSource.LIVE_SNAPSHOTS.label.contains("/snapshot", ignoreCase = true))
-        assertEquals("Persisted ML Harvest", EvaluationSource.PERSISTED_HARVEST.label)
+        assertEquals("Persisted Snapshots", EvaluationSource.PERSISTED_HARVEST.label)
     }
 }

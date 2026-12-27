@@ -7,8 +7,6 @@ import androidx.lifecycle.viewModelScope
 import com.siam.dmiatrl2.core.chart.BinanceFuturesClient
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.chart.SqliteChartStore
-import com.siam.dmiatrl2.core.market.MarketUniverseSnapshot
-import com.siam.dmiatrl2.core.market.ScanScopeMode
 import com.siam.dmiatrl2.core.engine.PersistedEngineState
 import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
 import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
@@ -23,21 +21,35 @@ import com.siam.dmiatrl2.core.harvester.SchedulerState
 import com.siam.dmiatrl2.core.harvester.SqliteResearchStore
 import com.siam.dmiatrl2.core.harvester.TrackedOutcome
 import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
+import com.siam.dmiatrl2.core.market.MarketUniverseSnapshot
+import com.siam.dmiatrl2.core.market.ScanScopeMode
 import com.siam.dmiatrl2.core.rules.AuthoringPath
-import com.siam.dmiatrl2.core.rules.ConditionOp
+import com.siam.dmiatrl2.core.rules.BooleanCondition
+import com.siam.dmiatrl2.core.rules.BooleanOp
+import com.siam.dmiatrl2.core.rules.ConditionGroup
+import com.siam.dmiatrl2.core.rules.EnumCondition
+import com.siam.dmiatrl2.core.rules.EnumOp
 import com.siam.dmiatrl2.core.rules.EvaluationSource
 import com.siam.dmiatrl2.core.rules.FieldValueType
-import com.siam.dmiatrl2.core.rules.ResearchRule
+import com.siam.dmiatrl2.core.rules.LeanCaptureSession
+import com.siam.dmiatrl2.core.rules.LeanRulePreset
+import com.siam.dmiatrl2.core.rules.LeanTelemetryDraftBuilder
+import com.siam.dmiatrl2.core.rules.NumericCondition
+import com.siam.dmiatrl2.core.rules.NumericOp
+import com.siam.dmiatrl2.core.rules.RecordEventAction
+import com.siam.dmiatrl2.core.rules.ResearchRuleMetadata
+import com.siam.dmiatrl2.core.rules.ResearchRuleRecord
+import com.siam.dmiatrl2.core.rules.RuleAction
 import com.siam.dmiatrl2.core.rules.RuleCondition
-import com.siam.dmiatrl2.core.rules.RuleConditionGroup
 import com.siam.dmiatrl2.core.rules.RuleDirection
 import com.siam.dmiatrl2.core.rules.RuleEvaluationRunReport
 import com.siam.dmiatrl2.core.rules.RuleEvaluationRunner
 import com.siam.dmiatrl2.core.rules.RuleJsonCodec
-import com.siam.dmiatrl2.core.rules.RuleLogicOp
 import com.siam.dmiatrl2.core.rules.RuleValidator
+import com.siam.dmiatrl2.core.rules.TagEventAction
+import com.siam.dmiatrl2.core.rules.TelemetryCategory
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
-import com.siam.dmiatrl2.core.rules.TelemetryToRuleBuilder
+import com.siam.dmiatrl2.core.rules.TelemetryRule
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,24 +73,43 @@ enum class RuleEditorMode(val label: String) {
     TELEMETRY_DRAFT("From Telemetry")
 }
 
+/** Which list inside `ConditionGroup` a condition belongs to. */
+enum class ConditionSlot(val label: String) {
+    ALL("ALL"),
+    ANY("ANY")
+}
+
 data class RuleStudioUiState(
     val activeTab: StudioTab = StudioTab.RULES,
     val editorMode: RuleEditorMode = RuleEditorMode.LIST,
-    val rules: List<ResearchRule> = emptyList(),
+    val rules: List<ResearchRuleRecord> = emptyList(),
     val events: List<RecordedObservationEvent> = emptyList(),
     val outcomes: List<TrackedOutcome> = emptyList(),
     val liveSnapshots: List<TelemetrySnapshot> = emptyList(),
     val importedSnapshots: List<TelemetrySnapshot> = emptyList(),
     val totalSnapshotCount: Int = 0,
-    val draftRule: ResearchRule = ResearchRule(
-        id = "rule-${UUID.randomUUID().toString().take(8)}",
-        name = "New Research Rule",
-        enabled = false,
-        direction = RuleDirection.NEUTRAL,
-        groups = listOf(RuleConditionGroup(id = "grp-1", logic = RuleLogicOp.AND))
+    val draftRecord: ResearchRuleRecord = ResearchRuleRecord(
+        rule = TelemetryRule(
+            id = "rule-${UUID.randomUUID().toString().take(8)}",
+            name = "New Research Rule",
+            enabled = false
+        ),
+        metadata = ResearchRuleMetadata(
+            direction = RuleDirection.NEUTRAL,
+            authoringPath = AuthoringPath.VISUAL_BUILDER,
+            symbolScope = null
+        )
     ),
+    // Lean opt-in capture picker state (0 checked by default)
+    val captureSession: LeanCaptureSession? = null,
+    val checkedCandidateIds: Set<String> = emptySet(),
+    val pickerSearch: String = "",
+    val pickerCategoryFilter: TelemetryCategory? = null,
+    val pickerDirection: RuleDirection = RuleDirection.NEUTRAL,
+    val pickerDraftName: String = "",
     val jsonDraftText: String = "",
     val validationErrors: List<String> = emptyList(),
+    val validationWarnings: List<String> = emptyList(),
     val rawConditionErrors: Map<String, String> = emptyMap(),
     val selectedTrajectoryEvent: RecordedObservationEvent? = null,
     val lastEvaluationReport: RuleEvaluationRunReport? = null,
@@ -193,8 +224,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun setScanScopeMode(mode: ScanScopeMode) = scheduler.setScopeMode(mode)
     fun setTopNCount(n: Int) = scheduler.setTopNCount(n)
     fun setWatchlistFromCsv(raw: String) {
-        val list = raw.split(',', ' ', '\n', '\t')
-        scheduler.setWatchlist(list)
+        scheduler.setWatchlist(raw.split(',', ' ', '\n', '\t'))
     }
 
     fun syncUniverseFromChart(snapshot: MarketUniverseSnapshot) {
@@ -236,7 +266,6 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     fun latestLocalSnapshotFor(symbol: String, tf: ChartTimeframe): TelemetrySnapshot? =
         scheduler.latestSnapshotFor(symbol, tf)
 
-    /** Looks up an exact persisted snapshot (live, archive, or reconstructed) from SQLite. */
     suspend fun findPersistedSnapshotForBar(
         symbol: String,
         tf: ChartTimeframe,
@@ -246,16 +275,11 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     private suspend fun handleLocalSnapshot(snapshot: TelemetrySnapshot, deferUiReload: Boolean) {
         val enabledRules = _uiState.value.rules.filter { it.enabled }
         val step = eventRecorder.onSnapshot(snapshot, enabledRules)
-        val skippedEv = if (step.updatedEvents.isNotEmpty()) {
-            researchStore.upsertEvents(step.updatedEvents)
-        } else 0
-        val skippedOut = if (step.updatedOutcomes.isNotEmpty()) {
-            researchStore.upsertOutcomes(step.updatedOutcomes)
-        } else 0
+        val skippedEv = if (step.updatedEvents.isNotEmpty()) researchStore.upsertEvents(step.updatedEvents) else 0
+        val skippedOut = if (step.updatedOutcomes.isNotEmpty()) researchStore.upsertOutcomes(step.updatedOutcomes) else 0
         if (step.newlyTriggeredCount > 0) {
             persistEngineState()
         }
-        // Persist compact snapshot in SQLite (CONFLICT_IGNORE keeps original capturedAtMs/provenance)
         researchStore.upsertSnapshot(snapshot)
         val totalConflicts = step.conflictsSkippedCount + skippedEv + skippedOut
 
@@ -357,8 +381,9 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 mode == RuleEditorMode.JSON_EDITOR && state.editorMode != RuleEditorMode.JSON_EDITOR -> {
                     state.copy(
                         editorMode = mode,
-                        jsonDraftText = RuleJsonCodec.encode(state.draftRule),
-                        validationErrors = emptyList()
+                        jsonDraftText = RuleJsonCodec.encode(state.draftRecord.rule),
+                        validationErrors = emptyList(),
+                        validationWarnings = emptyList()
                     )
                 }
                 state.editorMode == RuleEditorMode.JSON_EDITOR && mode != RuleEditorMode.JSON_EDITOR && state.jsonDraftText.isNotBlank() -> {
@@ -366,13 +391,14 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     if (decoded.isSuccess) {
                         state.copy(
                             editorMode = mode,
-                            draftRule = decoded.getOrThrow(),
+                            draftRecord = state.draftRecord.copy(rule = decoded.getOrThrow()),
                             validationErrors = emptyList(),
+                            validationWarnings = emptyList(),
                             rawConditionErrors = emptyMap()
                         )
                     } else {
                         state.copy(
-                            validationErrors = listOf("Fix JSON syntax before switching back: ${decoded.exceptionOrNull()?.message}")
+                            validationErrors = listOf("Fix JSON before switching back: ${decoded.exceptionOrNull()?.message}")
                         )
                     }
                 }
@@ -382,335 +408,444 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun openForContext(symbol: String, tf: ChartTimeframe) {
-        _uiState.update {
-            it.copy(
+        _uiState.update { st ->
+            st.copy(
                 activeTab = StudioTab.RULES,
-                draftRule = it.draftRule.copy(symbolScope = null, timeframeScope = tf),
+                draftRecord = st.draftRecord.copy(
+                    rule = st.draftRecord.rule.copy(timeframeFilter = tf.apiValue),
+                    metadata = st.draftRecord.metadata.copy(symbolScope = null)
+                ),
                 notice = "Context set to ${tf.label} · Symbol Scope: All Symbols (chart was $symbol)"
             )
         }
     }
 
     fun startNewJsonRule() {
-        val fresh = ResearchRule(
+        val freshRule = TelemetryRule(
             id = "rule-${UUID.randomUUID().toString().take(8)}",
             name = "Manual JSON Rule",
             enabled = false,
-            direction = RuleDirection.NEUTRAL,
-            authoringPath = AuthoringPath.JSON_EDITOR,
-            groups = listOf(
-                RuleConditionGroup(
-                    id = "grp-1",
-                    logic = RuleLogicOp.AND,
-                    conditions = listOf(
-                        RuleCondition(
-                            fieldId = "STRUCT",
-                            fieldType = FieldValueType.NUMBER,
-                            op = ConditionOp.GTE,
-                            numericValue = 60.0
-                        )
-                    )
-                )
+            timeframeFilter = null,
+            cooldownScans = 3,
+            conditions = ConditionGroup(
+                all = listOf(NumericCondition(field = TelemetryFieldCatalog.numericField("STRUCT")!!, op = NumericOp.GTE, value = 60.0))
+            )
+        )
+        val fresh = ResearchRuleRecord(
+            rule = freshRule,
+            metadata = ResearchRuleMetadata(
+                direction = RuleDirection.NEUTRAL,
+                authoringPath = AuthoringPath.JSON_EDITOR,
+                symbolScope = null
             )
         )
         _uiState.update {
             it.copy(
                 activeTab = StudioTab.RULES,
                 editorMode = RuleEditorMode.JSON_EDITOR,
-                draftRule = fresh,
-                jsonDraftText = RuleJsonCodec.encode(fresh),
-                validationErrors = emptyList()
+                draftRecord = fresh,
+                captureSession = null,
+                checkedCandidateIds = emptySet(),
+                jsonDraftText = RuleJsonCodec.encode(freshRule),
+                validationErrors = emptyList(),
+                validationWarnings = emptyList(),
+                rawConditionErrors = emptyMap()
             )
         }
     }
 
     fun startNewVisualRule() {
-        val fresh = ResearchRule(
-            id = "rule-${UUID.randomUUID().toString().take(8)}",
-            name = "Visual Research Rule",
-            enabled = false,
-            direction = RuleDirection.NEUTRAL,
-            authoringPath = AuthoringPath.VISUAL_BUILDER,
-            groups = listOf(RuleConditionGroup(id = "grp-1", logic = RuleLogicOp.AND))
+        val fresh = ResearchRuleRecord(
+            rule = TelemetryRule(
+                id = "rule-${UUID.randomUUID().toString().take(8)}",
+                name = "Visual Research Rule",
+                enabled = false,
+                conditions = ConditionGroup()
+            ),
+            metadata = ResearchRuleMetadata(
+                direction = RuleDirection.NEUTRAL,
+                authoringPath = AuthoringPath.VISUAL_BUILDER,
+                symbolScope = null
+            )
         )
         _uiState.update {
             it.copy(
                 activeTab = StudioTab.RULES,
                 editorMode = RuleEditorMode.VISUAL_BUILDER,
-                draftRule = fresh,
-                validationErrors = emptyList()
+                draftRecord = fresh,
+                captureSession = null,
+                checkedCandidateIds = emptySet(),
+                jsonDraftText = RuleJsonCodec.encode(fresh.rule),
+                validationErrors = emptyList(),
+                validationWarnings = emptyList(),
+                rawConditionErrors = emptyMap()
             )
         }
     }
 
-    fun editExistingRule(rule: ResearchRule, asJson: Boolean = false) {
+    fun editExistingRule(record: ResearchRuleRecord, asJson: Boolean = false) {
         _uiState.update {
             it.copy(
                 activeTab = StudioTab.RULES,
                 editorMode = if (asJson) RuleEditorMode.JSON_EDITOR else RuleEditorMode.VISUAL_BUILDER,
-                draftRule = rule,
-                jsonDraftText = RuleJsonCodec.encode(rule),
-                validationErrors = emptyList()
-            )
-        }
-    }
-
-    /** Method 3: Seed from a TelemetrySnapshot — always DISABLED by default. */
-    fun seedMethod3FromSnapshot(snapshot: TelemetrySnapshot) {
-        val draft = TelemetryToRuleBuilder.buildDraftFromSnapshot(snapshot, direction = RuleDirection.NEUTRAL)
-        _uiState.update {
-            it.copy(
-                activeTab = StudioTab.RULES,
-                editorMode = RuleEditorMode.TELEMETRY_DRAFT,
-                draftRule = draft,
-                jsonDraftText = RuleJsonCodec.encode(draft),
+                draftRecord = record,
+                captureSession = null,
+                checkedCandidateIds = emptySet(),
+                jsonDraftText = RuleJsonCodec.encode(record.rule),
                 validationErrors = emptyList(),
-                notice = "Loaded ${draft.groups.sumOf { g -> g.conditions.size }} compatible fields from ${snapshot.symbol} ${snapshot.timeframe} (${snapshot.provenance.label})."
+                validationWarnings = record.migrationWarnings,
+                rawConditionErrors = emptyMap()
             )
         }
     }
 
-    /** Method 3: Seed from an exact TrajectoryPoint (PRE/TRIGGER/POST) — always DISABLED by default. */
+    // -----------------------------------------------------------------------
+    // Lean opt-in capture picker (Chart Candle Historical V5 & Trajectory Row)
+    // -----------------------------------------------------------------------
+
+    fun seedMethod3FromSnapshot(snapshot: TelemetrySnapshot) {
+        val session = LeanTelemetryDraftBuilder.sessionFromSnapshot(snapshot)
+        openLeanCapturePicker(session)
+    }
+
     fun seedMethod3FromTrajectoryPoint(event: RecordedObservationEvent, point: TrajectoryPoint) {
-        val draft = TelemetryToRuleBuilder.buildDraftFromTrajectoryPoint(
+        val session = LeanTelemetryDraftBuilder.sessionFromTrajectoryPoint(
             point = point,
             symbol = event.symbol,
             timeframe = event.timeframe,
-            eventId = event.eventId,
+            eventId = event.eventId
+        )
+        openLeanCapturePicker(session)
+    }
+
+    private fun openLeanCapturePicker(session: LeanCaptureSession) {
+        // Strictly 0 checked conditions by default — user opts in or taps a lean preset.
+        val emptyDraft = LeanTelemetryDraftBuilder.buildRuleRecord(
+            session = session,
+            checkedFieldIds = emptySet(),
             direction = RuleDirection.NEUTRAL
         )
+        val availCount = session.candidates.count { it.available }
         _uiState.update {
             it.copy(
-                selectedTrajectoryEvent = null,
                 activeTab = StudioTab.RULES,
                 editorMode = RuleEditorMode.TELEMETRY_DRAFT,
-                draftRule = draft,
-                jsonDraftText = RuleJsonCodec.encode(draft),
+                selectedTrajectoryEvent = null,
+                captureSession = session,
+                checkedCandidateIds = emptySet(),
+                pickerSearch = "",
+                pickerCategoryFilter = null,
+                pickerDirection = RuleDirection.NEUTRAL,
+                pickerDraftName = session.defaultName,
+                draftRecord = emptyDraft,
+                jsonDraftText = RuleJsonCodec.encode(emptyDraft.rule),
                 validationErrors = emptyList(),
-                notice = "Loaded ${draft.groups.sumOf { g -> g.conditions.size }} fields from ${event.symbol} step ${draft.provenance?.relativeStepLabel}."
+                validationWarnings = emptyList(),
+                rawConditionErrors = emptyMap(),
+                notice = "$availCount available field(s) from ${session.symbol} ${session.timeframe?.label ?: ""} (${session.provenance.label}) — 0 checked by default. Pick fields or tap a preset."
             )
         }
     }
+
+    fun toggleCandidateChecked(fieldId: String) {
+        _uiState.update { st ->
+            val session = st.captureSession ?: return@update st
+            val cand = session.candidates.firstOrNull { it.spec.id == fieldId }
+            if (cand == null || !cand.available) return@update st
+            val next = if (fieldId in st.checkedCandidateIds) st.checkedCandidateIds - fieldId else st.checkedCandidateIds + fieldId
+            st.copy(checkedCandidateIds = next)
+        }
+    }
+
+    fun applyLeanPreset(preset: LeanRulePreset) {
+        _uiState.update { st ->
+            val session = st.captureSession ?: return@update st
+            val ids = LeanTelemetryDraftBuilder.presetFieldIds(preset, session)
+            val built = LeanTelemetryDraftBuilder.buildRuleRecord(
+                session = session,
+                checkedFieldIds = ids,
+                direction = st.pickerDirection,
+                name = st.pickerDraftName.ifBlank { session.defaultName },
+                ruleId = st.draftRecord.id
+            )
+            st.copy(
+                checkedCandidateIds = ids,
+                draftRecord = built,
+                jsonDraftText = RuleJsonCodec.encode(built.rule),
+                editorMode = RuleEditorMode.VISUAL_BUILDER,
+                validationErrors = emptyList(),
+                validationWarnings = emptyList(),
+                rawConditionErrors = emptyMap(),
+                notice = "Loaded '${preset.label}' preset (${ids.size} condition(s), DISABLED, All Symbols). Edit thresholds or switch to JSON."
+            )
+        }
+    }
+
+    fun clearPickerSelection() {
+        _uiState.update { it.copy(checkedCandidateIds = emptySet()) }
+    }
+
+    fun updatePickerSearch(q: String) {
+        _uiState.update { it.copy(pickerSearch = q) }
+    }
+
+    fun setPickerCategoryFilter(cat: TelemetryCategory?) {
+        _uiState.update { it.copy(pickerCategoryFilter = if (it.pickerCategoryFilter == cat) null else cat) }
+    }
+
+    fun setPickerDirection(dir: RuleDirection) {
+        _uiState.update { it.copy(pickerDirection = dir) }
+    }
+
+    fun setPickerDraftName(name: String) {
+        _uiState.update { it.copy(pickerDraftName = name) }
+    }
+
+    /** Materializes checked picker fields into the shared Visual Builder (`TELEMETRY_SELECTION`). */
+    fun buildDraftIntoVisualBuilder() {
+        _uiState.update { st ->
+            val session = st.captureSession ?: return@update st
+            if (st.checkedCandidateIds.isEmpty()) {
+                return@update st.copy(validationErrors = listOf("Check at least one available field or tap a preset (Core V5, OI + Flow, Stage + Traps)."))
+            }
+            val built = LeanTelemetryDraftBuilder.buildRuleRecord(
+                session = session,
+                checkedFieldIds = st.checkedCandidateIds,
+                direction = st.pickerDirection,
+                name = st.pickerDraftName.ifBlank { session.defaultName },
+                ruleId = st.draftRecord.id
+            )
+            st.copy(
+                draftRecord = built,
+                jsonDraftText = RuleJsonCodec.encode(built.rule),
+                editorMode = RuleEditorMode.VISUAL_BUILDER,
+                validationErrors = emptyList(),
+                validationWarnings = emptyList(),
+                rawConditionErrors = emptyMap(),
+                notice = "Built disabled draft with ${built.rule.conditions.all.size} condition(s) — provenance preserved (${session.provenance.label})."
+            )
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared Visual Builder & JSON Editor mutations
+    // -----------------------------------------------------------------------
 
     fun updateJsonText(text: String) {
         _uiState.update { it.copy(jsonDraftText = text, validationErrors = emptyList()) }
     }
 
-    fun updateDraftRule(transform: (ResearchRule) -> ResearchRule) {
-        _uiState.update { state ->
-            val updated = transform(state.draftRule)
-            state.copy(draftRule = updated, validationErrors = emptyList())
-        }
-    }
-
-    fun toggleGroupConditions(groupId: String, enabled: Boolean) {
-        updateDraftRule { rule ->
-            rule.copy(groups = rule.groups.map { g ->
-                if (g.id == groupId) g.copy(conditions = g.conditions.map { it.copy(enabled = enabled) }) else g
-            })
-        }
-    }
-
-    fun removeGroup(groupId: String) {
-        updateDraftRule { rule -> rule.copy(groups = rule.groups.filterNot { it.id == groupId }) }
-    }
-
-    /** One-tap helper clearing low-information defaults (`bool == false` or `NONE`/`NEUTRAL` enums). */
-    fun pruneQuietDefaultConditions() {
-        var pruned = 0
-        _uiState.update { state ->
-            val updated = state.draftRule.copy(
-                groups = state.draftRule.groups.map { g ->
-                    g.copy(conditions = g.conditions.map { c ->
-                        if (c.enabled && TelemetryFieldCatalog.isQuietDefaultCondition(c)) {
-                            pruned++
-                            c.copy(enabled = false)
-                        } else c
-                    })
-                }
-            )
-            state.copy(
-                draftRule = updated,
-                validationErrors = emptyList(),
-                notice = if (pruned > 0) "Unchecked $pruned quiet default flag(s) (false / NONE / NEUTRAL)."
-                else "No active quiet default flags to uncheck."
-            )
-        }
-    }
-
-    fun toggleCondition(groupId: String, conditionId: String) {
-        updateDraftRule { rule ->
-            rule.copy(groups = rule.groups.map { g ->
-                if (g.id == groupId) {
-                    g.copy(conditions = g.conditions.map { c ->
-                        if (c.id == conditionId) c.copy(enabled = !c.enabled) else c
-                    })
-                } else g
-            })
-        }
-    }
-
-    fun addGroup(logic: RuleLogicOp = RuleLogicOp.AND) {
-        updateDraftRule { rule ->
-            val nextIdx = rule.groups.size + 1
-            var newId = "grp-$nextIdx"
-            val existingIds = rule.groups.map { it.id }.toSet()
-            var suffix = nextIdx
-            while (newId in existingIds) {
-                suffix++
-                newId = "grp-$suffix"
-            }
-            rule.copy(groups = rule.groups + RuleConditionGroup(id = newId, logic = logic))
-        }
-    }
-
-    fun setGroupLogic(groupId: String, logic: RuleLogicOp) {
-        updateDraftRule { rule ->
-            rule.copy(groups = rule.groups.map { g ->
-                if (g.id == groupId) g.copy(logic = logic) else g
-            })
-        }
-    }
-
-    fun updateCondition(groupId: String, conditionId: String, transform: (RuleCondition) -> RuleCondition) {
-        updateDraftRule { rule ->
-            rule.copy(groups = rule.groups.map { g ->
-                if (g.id == groupId) {
-                    g.copy(conditions = g.conditions.map { c ->
-                        if (c.id == conditionId) transform(c) else c
-                    })
-                } else g
-            })
-        }
-    }
-
-    fun setConditionRawError(conditionId: String, error: String?) {
-        _uiState.update { state ->
-            val next = if (error == null) state.rawConditionErrors - conditionId
-            else state.rawConditionErrors + (conditionId to error)
-            state.copy(rawConditionErrors = next)
-        }
-    }
-
-    fun removeCondition(groupId: String, conditionId: String) {
-        _uiState.update { state ->
-            state.copy(
-                draftRule = state.draftRule.copy(groups = state.draftRule.groups.map { g ->
-                    if (g.id == groupId) g.copy(conditions = g.conditions.filterNot { it.id == conditionId }) else g
-                }),
-                rawConditionErrors = state.rawConditionErrors - conditionId,
+    fun updateDraftRule(transform: (TelemetryRule) -> TelemetryRule) {
+        _uiState.update { st ->
+            val nextRule = transform(st.draftRecord.rule)
+            st.copy(
+                draftRecord = st.draftRecord.copy(rule = nextRule),
+                jsonDraftText = RuleJsonCodec.encode(nextRule),
                 validationErrors = emptyList()
             )
         }
     }
 
-    fun addConditionFromCatalog(fieldId: String, targetGroupId: String? = null) {
-        val spec = TelemetryFieldCatalog.find(fieldId) ?: return
-        val newCond = when (spec.type) {
-            FieldValueType.NUMBER -> RuleCondition(
-                fieldId = spec.id,
-                fieldType = FieldValueType.NUMBER,
-                op = ConditionOp.GTE,
-                numericValue = ((spec.minHint + spec.maxHint) / 2.0)
-            )
-            FieldValueType.ENUM -> RuleCondition(
-                fieldId = spec.id,
-                fieldType = FieldValueType.ENUM,
-                op = ConditionOp.EQ,
-                enumValue = spec.enumOptions.firstOrNull() ?: "NEUTRAL"
-            )
-            FieldValueType.BOOLEAN -> RuleCondition(
-                fieldId = spec.id,
-                fieldType = FieldValueType.BOOLEAN,
-                op = ConditionOp.EQ,
-                booleanValue = true
+    fun updateDraftMetadata(transform: (ResearchRuleMetadata) -> ResearchRuleMetadata) {
+        _uiState.update { st ->
+            st.copy(
+                draftRecord = st.draftRecord.copy(metadata = transform(st.draftRecord.metadata)),
+                validationErrors = emptyList()
             )
         }
-        updateDraftRule { rule ->
-            val targetId = targetGroupId?.takeIf { id -> rule.groups.any { it.id == id } }
-                ?: rule.groups.firstOrNull()?.id
-            if (targetId == null) {
-                rule.copy(groups = listOf(RuleConditionGroup(id = "grp-1", conditions = listOf(newCond))))
-            } else {
-                rule.copy(groups = rule.groups.map { g ->
-                    if (g.id == targetId) g.copy(conditions = g.conditions + newCond) else g
-                })
+    }
+
+    fun addConditionFromCatalog(fieldId: String, slot: ConditionSlot) {
+        val spec = TelemetryFieldCatalog.find(fieldId) ?: return
+        val newCond: RuleCondition = when (spec.type) {
+            FieldValueType.NUMBER -> {
+                val f = TelemetryFieldCatalog.numericField(spec.id) ?: return
+                val defaultVal = when (spec.id) {
+                    "STRUCT", "TACT", "INV", "TRADE" -> 60.0
+                    "CROWD" -> 50.0
+                    "SMPE_RATIO" -> 1.2
+                    "VOL_SCALE" -> 1.0
+                    "EFFORT_RATIO", "EFFORT_PACE", "CLOSED_EFFORT_RATIO" -> 1.5
+                    else -> ((spec.minHint + spec.maxHint) / 2.0).let { if (it.isFinite()) it else 0.0 }
+                }
+                NumericCondition(field = f, op = NumericOp.GTE, value = defaultVal, lookbackScans = 0)
             }
+            FieldValueType.ENUM -> {
+                val f = TelemetryFieldCatalog.enumField(spec.id) ?: return
+                EnumCondition(field = f, op = EnumOp.EQ, value = spec.enumOptions.firstOrNull().orEmpty(), lookbackScans = 1)
+            }
+            FieldValueType.BOOLEAN -> {
+                val f = TelemetryFieldCatalog.booleanField(spec.id) ?: return
+                BooleanCondition(field = f, op = BooleanOp.IS, value = true, lookbackScans = 1)
+            }
+        }
+        updateDraftRule { r ->
+            val cg = r.conditions
+            r.copy(
+                conditions = when (slot) {
+                    ConditionSlot.ALL -> cg.copy(all = cg.all + newCond)
+                    ConditionSlot.ANY -> cg.copy(any = cg.any + newCond)
+                }
+            )
+        }
+    }
+
+    fun updateCondition(slot: ConditionSlot, index: Int, transform: (RuleCondition) -> RuleCondition) {
+        updateDraftRule { r ->
+            val cg = r.conditions
+            when (slot) {
+                ConditionSlot.ALL -> if (index in cg.all.indices) {
+                    r.copy(conditions = cg.copy(all = cg.all.toMutableList().also { it[index] = transform(it[index]) }))
+                } else r
+                ConditionSlot.ANY -> if (index in cg.any.indices) {
+                    r.copy(conditions = cg.copy(any = cg.any.toMutableList().also { it[index] = transform(it[index]) }))
+                } else r
+            }
+        }
+    }
+
+    fun removeCondition(slot: ConditionSlot, index: Int) {
+        _uiState.update { st ->
+            val cg = st.draftRecord.rule.conditions
+            val nextCg = when (slot) {
+                ConditionSlot.ALL -> if (index in cg.all.indices) cg.copy(all = cg.all.toMutableList().also { it.removeAt(index) }) else cg
+                ConditionSlot.ANY -> if (index in cg.any.indices) cg.copy(any = cg.any.toMutableList().also { it.removeAt(index) }) else cg
+            }
+            val nextRule = st.draftRecord.rule.copy(conditions = nextCg)
+            val errKey = "${slot.name}:$index"
+            st.copy(
+                draftRecord = st.draftRecord.copy(rule = nextRule),
+                jsonDraftText = RuleJsonCodec.encode(nextRule),
+                rawConditionErrors = st.rawConditionErrors - errKey,
+                validationErrors = emptyList()
+            )
+        }
+    }
+
+    fun setConditionRawError(key: String, error: String?) {
+        _uiState.update { st ->
+            val next = if (error == null) st.rawConditionErrors - key else st.rawConditionErrors + (key to error)
+            st.copy(rawConditionErrors = next)
+        }
+    }
+
+    fun addAction(action: RuleAction) {
+        updateDraftRule { r -> r.copy(actions = r.actions + action) }
+    }
+
+    fun updateAction(index: Int, transform: (RuleAction) -> RuleAction) {
+        updateDraftRule { r ->
+            if (index !in r.actions.indices) return@updateDraftRule r
+            val next = r.actions.toMutableList().also { it[index] = transform(it[index]) }
+            r.copy(actions = next)
+        }
+    }
+
+    fun removeAction(index: Int) {
+        updateDraftRule { r ->
+            if (index !in r.actions.indices) return@updateDraftRule r
+            r.copy(actions = r.actions.toMutableList().also { it.removeAt(index) })
         }
     }
 
     fun saveFromJsonEditor() {
         val state = _uiState.value
-        val raw = state.jsonDraftText
-        val decoded = RuleJsonCodec.decode(raw).getOrElse { err ->
-            _uiState.update { it.copy(validationErrors = listOf("JSON parse error: ${err.message}")) }
+        val decoded = RuleJsonCodec.decode(state.jsonDraftText)
+        if (decoded.isFailure) {
+            _uiState.update {
+                it.copy(validationErrors = listOf("Invalid rule JSON: ${decoded.exceptionOrNull()?.message}"))
+            }
             return
         }
-        val existing = state.rules.firstOrNull { it.id == decoded.id }
+        val rule = decoded.getOrThrow()
+        val existing = state.rules.firstOrNull { it.id == rule.id }
         val preservedPath = resolveAuthoringPathOnSave(
-            decoded = decoded,
-            currentDraft = state.draftRule,
+            fallbackPath = AuthoringPath.JSON_EDITOR,
+            draftId = state.draftRecord.id,
+            savedId = rule.id,
+            draftPath = state.draftRecord.authoringPath,
             existingRule = existing
         )
-        saveRuleInternal(decoded.copy(authoringPath = preservedPath))
+        val record = state.draftRecord.copy(
+            rule = rule,
+            metadata = state.draftRecord.metadata.copy(
+                authoringPath = preservedPath,
+                migrationWarnings = emptyList()
+            )
+        )
+        saveRecordInternal(record)
     }
 
     fun saveCurrentDraft(forceDisabled: Boolean = false) {
         val state = _uiState.value
-        val activeRawErrors = state.rawConditionErrors.filterKeys { cid ->
-            state.draftRule.groups.any { g -> g.conditions.any { it.id == cid && it.enabled } }
-        }
-        if (activeRawErrors.isNotEmpty()) {
-            _uiState.update { it.copy(validationErrors = activeRawErrors.values.toList()) }
+        if (state.rawConditionErrors.isNotEmpty()) {
+            _uiState.update {
+                it.copy(validationErrors = state.rawConditionErrors.values.toList())
+            }
             return
         }
-        val existing = state.rules.firstOrNull { it.id == state.draftRule.id }
-        val preservedPath = existing?.authoringPath ?: state.draftRule.authoringPath
-        val toSave = state.draftRule.copy(
-            enabled = if (forceDisabled) false else state.draftRule.enabled,
-            authoringPath = preservedPath
+        val rule = if (forceDisabled) state.draftRecord.rule.copy(enabled = false) else state.draftRecord.rule
+        val record = state.draftRecord.copy(
+            rule = rule,
+            metadata = state.draftRecord.metadata.copy(migrationWarnings = emptyList())
         )
-        saveRuleInternal(toSave)
+        saveRecordInternal(record)
     }
 
-    private fun saveRuleInternal(rule: ResearchRule) {
-        val validation = RuleValidator.validate(rule)
-        if (!validation.isValid) {
-            _uiState.update { it.copy(validationErrors = validation.errors) }
+    private fun saveRecordInternal(record: ResearchRuleRecord) {
+        val valRes = RuleValidator.validate(record.rule)
+        if (!valRes.isValid) {
+            _uiState.update { it.copy(validationErrors = valRes.errors, validationWarnings = valRes.warnings) }
             return
         }
         viewModelScope.launch {
-            val saved = researchStore.saveRule(rule)
+            val saved = researchStore.saveRule(record)
             val all = researchStore.loadRules()
             _uiState.update {
                 it.copy(
                     rules = all,
+                    draftRecord = saved,
+                    captureSession = null,
+                    checkedCandidateIds = emptySet(),
+                    jsonDraftText = RuleJsonCodec.encode(saved.rule),
                     editorMode = RuleEditorMode.LIST,
                     validationErrors = emptyList(),
-                    notice = "Saved '${saved.name}' rev.${saved.revision} (${if (saved.enabled) "ENABLED" else "DISABLED"}, ${saved.direction.label})."
+                    validationWarnings = valRes.warnings,
+                    rawConditionErrors = emptyMap(),
+                    notice = "Saved '${saved.name}' rev.${saved.revision} (${if (saved.enabled) "ENABLED" else "DISABLED"}, ${saved.authoringPath.label})."
                 )
             }
         }
     }
 
-    fun toggleRuleEnabled(rule: ResearchRule) {
+    fun toggleRuleEnabled(record: ResearchRuleRecord) {
         viewModelScope.launch {
-            researchStore.setRuleEnabled(rule.id, !rule.enabled)
-            val all = researchStore.loadRules()
-            _uiState.update { it.copy(rules = all) }
+            val nextEnabled = !record.enabled
+            researchStore.setRuleEnabled(record.id, nextEnabled)
+            _uiState.update {
+                it.copy(
+                    rules = researchStore.loadRules(),
+                    notice = "'${record.name}' ${if (nextEnabled) "ENABLED" else "DISABLED"}."
+                )
+            }
         }
     }
 
-    fun duplicateRule(rule: ResearchRule) {
+    fun duplicateRule(record: ResearchRuleRecord) {
         viewModelScope.launch {
             val now = System.currentTimeMillis()
-            val copy = rule.copy(
-                id = "rule-${UUID.randomUUID().toString().take(8)}",
-                name = if (rule.name.endsWith(" (Copy)")) rule.name else "${rule.name} (Copy)",
-                revision = 1,
-                enabled = false, // Duplicates always start disabled until reviewed
-                createdAtMs = now,
-                updatedAtMs = now
+            val copy = ResearchRuleRecord(
+                rule = record.rule.copy(
+                    id = "rule-${UUID.randomUUID().toString().take(8)}",
+                    name = "${record.name} (Copy)",
+                    enabled = false
+                ),
+                metadata = record.metadata.copy(
+                    revision = 1,
+                    migrationWarnings = emptyList(),
+                    createdAtMs = now,
+                    updatedAtMs = now
+                )
             )
             val saved = researchStore.saveRule(copy)
             val all = researchStore.loadRules()
@@ -739,10 +874,10 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch { persistEngineState() }
     }
 
-    fun deleteRule(rule: ResearchRule) {
+    fun deleteRule(record: ResearchRuleRecord) {
         viewModelScope.launch {
-            researchStore.deleteRule(rule.id)
-            _uiState.update { it.copy(rules = researchStore.loadRules(), notice = "Deleted '${rule.name}'.") }
+            researchStore.deleteRule(record.id)
+            _uiState.update { it.copy(rules = researchStore.loadRules(), notice = "Deleted '${record.name}'.") }
         }
     }
 
@@ -762,25 +897,25 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(outcomesFilter = transform(it.outcomesFilter)) }
     }
 
-    fun runEvaluation(rule: ResearchRule, source: EvaluationSource) {
+    fun runEvaluation(record: ResearchRuleRecord, source: EvaluationSource) {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val state = _uiState.value
             val snaps = when (source) {
                 EvaluationSource.LIVE_SNAPSHOTS -> state.liveSnapshots
                 EvaluationSource.PERSISTED_HARVEST -> researchStore.loadAllSnapshotsForReplay(
-                    symbol = rule.symbolScope,
-                    timeframe = rule.timeframeScope?.apiValue
+                    symbol = record.symbolScope,
+                    timeframe = record.timeframeScope?.apiValue
                 )
             }
             val report = withContext(Dispatchers.Default) {
-                RuleEvaluationRunner.evaluateSnapshots(rule, snaps, source)
+                RuleEvaluationRunner.evaluateSnapshots(record, snaps, source)
             }
             _uiState.update {
                 it.copy(
                     isBusy = false,
                     lastEvaluationReport = report,
-                    notice = "Evaluated '${rule.name}' on ${report.totalRowsScanned} row(s): ${report.matches.size} match(es), ${report.suppressedByCooldown} cooldown, ${report.skippedDueToMissingFields} missing."
+                    notice = "Evaluated '${record.name}' on ${report.totalRowsScanned} row(s): ${report.matches.size} match(es), ${report.suppressedByCooldown} cooldown, ${report.skippedDueToMissingFields} missing."
                 )
             }
         }
@@ -808,7 +943,6 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         if (traj != null && triggerPt != null) {
             seedMethod3FromTrajectoryPoint(traj, triggerPt)
         } else {
-            // Fall back to matching live or imported snapshot by symbol/timeframe
             val state = _uiState.value
             val snap = (state.liveSnapshots + state.importedSnapshots).firstOrNull {
                 it.symbol.equals(outcome.symbol, ignoreCase = true) &&
@@ -854,19 +988,21 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
 
 /**
  * Preserves the original [AuthoringPath] when saving an edited rule or draft through
- * another editor tab (e.g., editing a Method 3 `TELEMETRY_SELECTION` draft in JSON Editor
- * or Visual Builder), while honoring the declared path on newly created rules.
+ * another editor tab (e.g., editing a `TELEMETRY_SELECTION` draft in JSON Editor or
+ * Visual Builder), while honoring [fallbackPath] for brand-new rules.
  */
 internal fun resolveAuthoringPathOnSave(
-    decoded: ResearchRule,
-    currentDraft: ResearchRule,
-    existingRule: ResearchRule?
+    fallbackPath: AuthoringPath,
+    draftId: String,
+    savedId: String,
+    draftPath: AuthoringPath,
+    existingRule: ResearchRuleRecord?
 ): AuthoringPath {
-    if (existingRule != null && existingRule.id == decoded.id) {
+    if (existingRule != null && existingRule.id == savedId) {
         return existingRule.authoringPath
     }
-    if (currentDraft.id == decoded.id) {
-        return currentDraft.authoringPath
+    if (draftId == savedId) {
+        return draftPath
     }
-    return decoded.authoringPath
+    return fallbackPath
 }

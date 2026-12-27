@@ -5,7 +5,9 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.siam.dmiatrl2.core.engine.PersistedEngineState
-import com.siam.dmiatrl2.core.rules.ResearchRule
+import com.siam.dmiatrl2.core.rules.LegacyRuleMigrationAdapter
+import com.siam.dmiatrl2.core.rules.ResearchRuleMetadata
+import com.siam.dmiatrl2.core.rules.ResearchRuleRecord
 import com.siam.dmiatrl2.core.rules.RuleJsonCodec
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
@@ -40,7 +42,10 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
                 enabled INTEGER NOT NULL,
                 direction TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
-                rule_json TEXT NOT NULL
+                rule_json TEXT NOT NULL,
+                rule_json_v1_backup TEXT,
+                metadata_json TEXT,
+                schema_version INTEGER NOT NULL DEFAULT 3
             )
             """.trimIndent()
         )
@@ -103,23 +108,99 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = onCreate(db)
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        onCreate(db)
+        if (oldVersion < 3) {
+            migrateRulesV2ToV3(db)
+        }
+    }
 
-    suspend fun saveRule(rule: ResearchRule): ResearchRule = withContext(Dispatchers.IO) {
+    private fun migrateRulesV2ToV3(db: SQLiteDatabase) {
+        val existingCols = HashSet<String>()
+        db.rawQuery("PRAGMA table_info(research_rules)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) {
+                if (nameIdx >= 0) existingCols.add(c.getString(nameIdx))
+            }
+        }
+        if ("rule_json_v1_backup" !in existingCols) {
+            db.execSQL("ALTER TABLE research_rules ADD COLUMN rule_json_v1_backup TEXT")
+        }
+        if ("metadata_json" !in existingCols) {
+            db.execSQL("ALTER TABLE research_rules ADD COLUMN metadata_json TEXT")
+        }
+        if ("schema_version" !in existingCols) {
+            db.execSQL("ALTER TABLE research_rules ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 2")
+        }
+
+        val toMigrate = ArrayList<Triple<String, String, String?>>()
+        db.rawQuery(
+            "SELECT id, rule_json, rule_json_v1_backup FROM research_rules WHERE schema_version < 3 OR metadata_json IS NULL",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                val raw = c.getString(1)
+                val backup = if (c.isNull(2)) null else c.getString(2)
+                toMigrate.add(Triple(id, raw, backup))
+            }
+        }
+        if (toMigrate.isEmpty()) return
+
+        db.beginTransaction()
+        try {
+            for ((id, raw, existingBackup) in toMigrate) {
+                val res = LegacyRuleMigrationAdapter.migrate(raw)
+                val migrated = res.record
+                val ruleJson = RuleJsonCodec.encode(migrated.rule)
+                val metaJson = RuleJsonCodec.encodeMetadata(migrated.metadata)
+                db.update(
+                    "research_rules",
+                    ContentValues().apply {
+                        put("revision", migrated.revision)
+                        put("enabled", if (migrated.enabled) 1 else 0)
+                        put("direction", migrated.direction.name)
+                        put("rule_json", ruleJson)
+                        if (existingBackup == null) {
+                            put("rule_json_v1_backup", res.originalJson)
+                        }
+                        put("metadata_json", metaJson)
+                        put("schema_version", 3)
+                    },
+                    "id = ?",
+                    arrayOf(id)
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    suspend fun saveRule(record: ResearchRuleRecord): ResearchRuleRecord = withContext(Dispatchers.IO) {
         val db = writableDatabase
         val now = System.currentTimeMillis()
-        var nextRev = rule.revision
-        db.rawQuery("SELECT MAX(revision) FROM rule_revisions WHERE rule_id = ?", arrayOf(rule.id)).use { c ->
+        var nextRev = record.revision
+        db.rawQuery("SELECT MAX(revision) FROM rule_revisions WHERE rule_id = ?", arrayOf(record.id)).use { c ->
             if (c.moveToFirst() && !c.isNull(0)) {
                 nextRev = c.getInt(0) + 1
             }
         }
-        val persisted = rule.copy(
+        val persistedMeta = record.metadata.copy(
             revision = nextRev,
-            createdAtMs = if (rule.createdAtMs > 0L) rule.createdAtMs else now,
+            createdAtMs = if (record.metadata.createdAtMs > 0L) record.metadata.createdAtMs else now,
             updatedAtMs = now
         )
-        val encoded = RuleJsonCodec.encode(persisted)
+        val persisted = record.copy(metadata = persistedMeta)
+        val encodedRule = RuleJsonCodec.encode(persisted.rule)
+        val encodedMeta = RuleJsonCodec.encodeMetadata(persistedMeta)
+
+        // Preserve any existing rule_json_v1_backup across subsequent saves!
+        val existingBackup = db.rawQuery(
+            "SELECT rule_json_v1_backup FROM research_rules WHERE id = ?",
+            arrayOf(persisted.id)
+        ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
+
         db.beginTransaction()
         try {
             db.insertWithOnConflict(
@@ -129,8 +210,11 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
                     put("revision", persisted.revision)
                     put("enabled", if (persisted.enabled) 1 else 0)
                     put("direction", persisted.direction.name)
-                    put("updated_at_ms", persisted.updatedAtMs)
-                    put("rule_json", encoded)
+                    put("updated_at_ms", persistedMeta.updatedAtMs)
+                    put("rule_json", encodedRule)
+                    if (existingBackup != null) put("rule_json_v1_backup", existingBackup)
+                    put("metadata_json", encodedMeta)
+                    put("schema_version", 3)
                 },
                 SQLiteDatabase.CONFLICT_REPLACE
             )
@@ -140,7 +224,7 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
                     put("rule_id", persisted.id)
                     put("revision", persisted.revision)
                     put("saved_at_ms", now)
-                    put("rule_json", encoded)
+                    put("rule_json", encodedRule)
                 },
                 SQLiteDatabase.CONFLICT_REPLACE
             )
@@ -151,38 +235,74 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
         persisted
     }
 
-    suspend fun loadRules(): List<ResearchRule> = withContext(Dispatchers.IO) {
-        val out = ArrayList<ResearchRule>()
-        readableDatabase.rawQuery("SELECT rule_json FROM research_rules ORDER BY updated_at_ms DESC", null).use { c ->
+    suspend fun loadRules(): List<ResearchRuleRecord> = withContext(Dispatchers.IO) {
+        val out = ArrayList<ResearchRuleRecord>()
+        readableDatabase.rawQuery(
+            "SELECT rule_json, metadata_json, revision, enabled, direction, updated_at_ms, schema_version FROM research_rules ORDER BY updated_at_ms DESC",
+            null
+        ).use { c ->
             while (c.moveToNext()) {
-                RuleJsonCodec.decode(c.getString(0)).getOrNull()?.let(out::add)
+                val ruleJson = c.getString(0)
+                val metaJson = if (c.isNull(1)) null else c.getString(1)
+                val schemaVer = c.getInt(6)
+                if (schemaVer < 3 || metaJson == null) {
+                    out.add(LegacyRuleMigrationAdapter.migrate(ruleJson).record)
+                } else {
+                    val rule = RuleJsonCodec.decode(ruleJson).getOrNull() ?: continue
+                    val meta = RuleJsonCodec.decodeMetadata(metaJson).getOrElse {
+                        ResearchRuleMetadata(
+                            revision = c.getInt(2),
+                            updatedAtMs = c.getLong(5)
+                        )
+                    }
+                    out.add(ResearchRuleRecord(rule = rule, metadata = meta))
+                }
             }
         }
         out
     }
 
-    /** Updates only `enabled` state without bumping `revision` or polluting `rule_revisions`. */
-    suspend fun setRuleEnabled(ruleId: String, enabled: Boolean): ResearchRule? = withContext(Dispatchers.IO) {
-        val db = writableDatabase
-        val existingJson = db.rawQuery(
-            "SELECT rule_json FROM research_rules WHERE id = ?",
+    /** Returns verbatim legacy v1 rule JSON backup if this rule was migrated from DB v2. */
+    suspend fun loadRawRuleBackup(ruleId: String): String? = withContext(Dispatchers.IO) {
+        readableDatabase.rawQuery(
+            "SELECT rule_json_v1_backup FROM research_rules WHERE id = ?",
             arrayOf(ruleId)
-        ).use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: return@withContext null
-        val existing = RuleJsonCodec.decode(existingJson).getOrNull() ?: return@withContext null
-        val updated = existing.copy(enabled = enabled, updatedAtMs = System.currentTimeMillis())
-        db.insertWithOnConflict(
-            "research_rules", null,
+        ).use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null }
+    }
+
+    /** Updates only `enabled` state without bumping `revision` or polluting `rule_revisions`. */
+    suspend fun setRuleEnabled(ruleId: String, enabled: Boolean): ResearchRuleRecord? = withContext(Dispatchers.IO) {
+        val db = writableDatabase
+        val row = db.rawQuery(
+            "SELECT rule_json, metadata_json, rule_json_v1_backup FROM research_rules WHERE id = ?",
+            arrayOf(ruleId)
+        ).use { c ->
+            if (c.moveToFirst()) {
+                Triple(
+                    c.getString(0),
+                    if (c.isNull(1)) null else c.getString(1),
+                    if (c.isNull(2)) null else c.getString(2)
+                )
+            } else null
+        } ?: return@withContext null
+        val rule = RuleJsonCodec.decode(row.first).getOrNull() ?: return@withContext null
+        val meta = row.second?.let { RuleJsonCodec.decodeMetadata(it).getOrNull() } ?: ResearchRuleMetadata()
+        val now = System.currentTimeMillis()
+        val updatedRule = rule.copy(enabled = enabled)
+        val updatedMeta = meta.copy(updatedAtMs = now)
+        db.update(
+            "research_rules",
             ContentValues().apply {
-                put("id", updated.id)
-                put("revision", updated.revision)
-                put("enabled", if (updated.enabled) 1 else 0)
-                put("direction", updated.direction.name)
-                put("updated_at_ms", updated.updatedAtMs)
-                put("rule_json", RuleJsonCodec.encode(updated))
+                put("enabled", if (enabled) 1 else 0)
+                put("updated_at_ms", now)
+                put("rule_json", RuleJsonCodec.encode(updatedRule))
+                put("metadata_json", RuleJsonCodec.encodeMetadata(updatedMeta))
+                if (row.third != null) put("rule_json_v1_backup", row.third)
             },
-            SQLiteDatabase.CONFLICT_REPLACE
+            "id = ?",
+            arrayOf(ruleId)
         )
-        updated
+        ResearchRuleRecord(updatedRule, updatedMeta)
     }
 
     suspend fun deleteRule(id: String) = withContext(Dispatchers.IO) {
@@ -525,7 +645,7 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
 
     companion object {
         const val DB_NAME = "dmiatrl2_research.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
         private const val KEY_V5_ENGINE = "v5_engine_state"
     }
 }

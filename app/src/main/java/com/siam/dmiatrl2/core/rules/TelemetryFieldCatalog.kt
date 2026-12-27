@@ -1,15 +1,25 @@
 package com.siam.dmiatrl2.core.rules
 
+import kotlin.math.abs
+
 /**
- * UI and pruning categories for rule-compatible telemetry measurements.
- * Used by Visual Builder (Method 2) and Telemetry-Based Creation (Method 3).
+ * Scanner card-aligned categories for the lean capture picker & Visual Builder.
  */
 enum class TelemetryCategory(val label: String) {
-    PRICE_STRUCTURE("Price / Structure"),
-    OI_POSITIONING("OI / Positioning"),
-    ORDER_FLOW("Order Flow"),
-    CAMPAIGN_CARD8("Campaign / Card 8"),
-    CONTEXT("Context & Flags")
+    CARD_3_SMPE("Card 3 (SMPE)"),
+    CARD_6_OI_CARRY("Card 6 (OI & Carry)"),
+    CARD_7_ORDER_FLOW("Card 7 (Order Flow)"),
+    CARD_8_CONSENSUS("Card 8 (Flow Consensus)"),
+    VALT("VALT (Volatility)"),
+    STAGE_FLAGS("Stage & Flags"),
+    ROW_CONTEXT("Row Context")
+}
+
+/** Lean 1-tap starter presets for opt-in telemetry rule capture (4–6 headline fields). */
+enum class LeanRulePreset(val label: String, val description: String) {
+    CORE_V5("Core V5", "Stage, OI Regime, Flow Regime, STRUCT, TACT, Dead Market"),
+    OI_FLOW("OI + Flow", "OI Δ%, OI Regime, Delta%, Flow Regime, SMPE Ratio"),
+    STAGE_TRAPS("Stage + Traps", "Stage, Intent, Tier + active trap/squeeze flags")
 }
 
 data class TelemetryFieldSpec(
@@ -20,12 +30,20 @@ data class TelemetryFieldSpec(
     val minHint: Double = 0.0,
     val maxHint: Double = 100.0,
     val enumOptions: List<String> = emptyList(),
-    val unit: String = ""
+    val unit: String = "",
+    /** Alias duplicates stay accepted in JSON validation/evaluation but hidden from presets & pickers. */
+    val hiddenFromPicker: Boolean = false
 )
 
 /**
- * Scanner `TelemetryCatalog`-compatible field registry with exact case-sensitive
- * enum strings verified directly against PerpRadarScanner engines (read-only).
+ * Exact 43-field Scanner-parity Rule DSL catalog:
+ * - Numeric: 22
+ * - Enum: 8
+ * - Boolean: 13 (including 2 hidden alias duplicates: `HAS_SQUEEZE_RISK`, `IS_LEVERAGED_STANDOFF`)
+ *
+ * DMIATRL2-only extras (`BUY_SHARE_PCT`, `SELL_SHARE_PCT`, `SR_RANGE_POS_*`,
+ * `RANGE_WIDTH_20_PCT`, `RET_1_PCT`, `CLOSED_DELTA_PCT`, `MAX_CLOSED_EFFORT_RATIO_20`, etc.)
+ * are intentionally excluded from rule JSON generation and validation.
  */
 object TelemetryFieldCatalog {
 
@@ -114,165 +132,134 @@ object TelemetryFieldCatalog {
     )
 
     val ALL: List<TelemetryFieldSpec> = listOf(
-        // Price / Structure
-        TelemetryFieldSpec("LIVE_PRICE", "Live Price", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 150_000.0),
-        TelemetryFieldSpec("STRUCT", "Structural Score", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 100.0),
-        TelemetryFieldSpec("TACT", "Tactical Score", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 100.0),
-        TelemetryFieldSpec("SR_RANGE_POS_50", "S/R Range Pos (50b)", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 1.0),
-        TelemetryFieldSpec("SR_RANGE_POS_20", "S/R Range Pos (20b)", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 1.0),
-        TelemetryFieldSpec("SR_DIST_TO_LOW_20_PCT", "Dist to Low (20b) %", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, -5.0, 30.0, unit = "%"),
-        TelemetryFieldSpec("CLOSED_5M_SR_RANGE_POS_50", "S/R Range Pos 50b (5m)", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 1.0),
-        TelemetryFieldSpec("CLOSED_5M_SR_DIST_TO_LOW_20_PCT", "Dist to Low 20b (5m) %", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, -5.0, 30.0, unit = "%"),
-        TelemetryFieldSpec("RANGE_WIDTH_20_PCT", "Range Width 20b %", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, 0.0, 30.0, unit = "%"),
-        TelemetryFieldSpec("RET_1_PCT", "Closed 1-Bar Ret %", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, -10.0, 10.0, unit = "%"),
-        TelemetryFieldSpec("LATEST_MOVE_PCT", "Latest Raw Move %", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, -10.0, 10.0, unit = "%"),
-        TelemetryFieldSpec("CHANGE_24H_PCT", "24h Change %", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, -50.0, 50.0, unit = "%"),
-        TelemetryFieldSpec("PAZ_BLEND_AB", "PAZ Blend A+B", FieldValueType.NUMBER, TelemetryCategory.PRICE_STRUCTURE, -1.0, 1.0),
+        // Card 3 (SMPE) — 1
+        TelemetryFieldSpec("SMPE_RATIO", "SMPE Capital Ratio", FieldValueType.NUMBER, TelemetryCategory.CARD_3_SMPE, 0.1, 5.0),
 
-        // OI / Positioning
-        TelemetryFieldSpec("INV", "Inventory Score", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, 0.0, 100.0),
-        TelemetryFieldSpec("CROWD", "Crowding Risk", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, 0.0, 100.0),
-        TelemetryFieldSpec("OI_DELTA_PCT", "OI Δ%", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -15.0, 15.0, unit = "%"),
-        TelemetryFieldSpec("OI_20B_PCT", "OI 20b Δ%", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -30.0, 30.0, unit = "%"),
-        TelemetryFieldSpec("CLOSED_5M_OI_DELTA_PCT", "Closed OI Δ% (5m)", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -15.0, 15.0, unit = "%"),
-        TelemetryFieldSpec("CLOSED_5M_OI_20B_PCT", "Closed OI 20b Δ% (5m)", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -30.0, 30.0, unit = "%"),
-        TelemetryFieldSpec("SMPE_RATIO", "SMPE Capital Ratio", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, 0.1, 5.0),
-        TelemetryFieldSpec("OI_DELTA_STREAK_SCANS", "OI Δ Streak (Scans)", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -20.0, 20.0),
-        TelemetryFieldSpec("MARK_INDEX_BASIS", "Mark/Index Basis %", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -2.0, 2.0, unit = "%"),
-        TelemetryFieldSpec("FUNDING_RATE", "Funding Rate %", FieldValueType.NUMBER, TelemetryCategory.OI_POSITIONING, -0.5, 0.5, unit = "%"),
-        TelemetryFieldSpec("OI_REGIME", "OI Active Regime", FieldValueType.ENUM, TelemetryCategory.OI_POSITIONING, enumOptions = OI_ACTIVE_REGIMES),
-        TelemetryFieldSpec("OI_20B_REGIME", "OI 20b Regime", FieldValueType.ENUM, TelemetryCategory.OI_POSITIONING, enumOptions = OI_20B_REGIMES),
+        // Card 6 (OI & Carry) — 7
+        TelemetryFieldSpec("OI_DELTA_PCT", "OI Δ%", FieldValueType.NUMBER, TelemetryCategory.CARD_6_OI_CARRY, -15.0, 15.0, unit = "%"),
+        TelemetryFieldSpec("OI_20B_PCT", "OI 20b Δ%", FieldValueType.NUMBER, TelemetryCategory.CARD_6_OI_CARRY, -30.0, 30.0, unit = "%"),
+        TelemetryFieldSpec("OI_DELTA_STREAK_SCANS", "OI Δ Streak (Scans)", FieldValueType.NUMBER, TelemetryCategory.CARD_6_OI_CARRY, -20.0, 20.0),
+        TelemetryFieldSpec("MARK_INDEX_BASIS", "Mark/Index Basis %", FieldValueType.NUMBER, TelemetryCategory.CARD_6_OI_CARRY, -2.0, 2.0, unit = "%"),
+        TelemetryFieldSpec("FUNDING_RATE", "Funding Rate %", FieldValueType.NUMBER, TelemetryCategory.CARD_6_OI_CARRY, -0.5, 0.5, unit = "%"),
+        TelemetryFieldSpec("OI_REGIME", "OI Active Regime", FieldValueType.ENUM, TelemetryCategory.CARD_6_OI_CARRY, enumOptions = OI_ACTIVE_REGIMES),
+        TelemetryFieldSpec("OI_20B_REGIME", "OI 20b Regime", FieldValueType.ENUM, TelemetryCategory.CARD_6_OI_CARRY, enumOptions = OI_20B_REGIMES),
 
-        // Order Flow
-        TelemetryFieldSpec("DELTA_PCT", "Order Flow Δ%", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, -100.0, 100.0, unit = "%"),
-        TelemetryFieldSpec("CLOSED_DELTA_PCT", "Closed Flow Δ%", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, -100.0, 100.0, unit = "%"),
-        TelemetryFieldSpec("BUY_SHARE_PCT", "Buy Share %", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 100.0, unit = "%"),
-        TelemetryFieldSpec("SELL_SHARE_PCT", "Sell Share %", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 100.0, unit = "%"),
-        TelemetryFieldSpec("EFFORT_RATIO", "Effort Ratio", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 10.0),
-        TelemetryFieldSpec("BAR_ELAPSED_RATIO", "Bar Elapsed Ratio", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 1.0),
-        TelemetryFieldSpec("EFFORT_PACE", "Effort Pace", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 10.0),
-        TelemetryFieldSpec("CLOSED_EFFORT_RATIO", "Closed Effort Ratio", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 10.0),
-        TelemetryFieldSpec("MAX_CLOSED_EFFORT_RATIO_20", "Max Closed Effort (20b)", FieldValueType.NUMBER, TelemetryCategory.ORDER_FLOW, 0.0, 10.0),
-        TelemetryFieldSpec("FLOW_REGIME", "Order Flow Regime", FieldValueType.ENUM, TelemetryCategory.ORDER_FLOW, enumOptions = FLOW_REGIMES),
+        // Card 7 (Order Flow) — 5
+        TelemetryFieldSpec("DELTA_PCT", "Order Flow Δ%", FieldValueType.NUMBER, TelemetryCategory.CARD_7_ORDER_FLOW, -100.0, 100.0, unit = "%"),
+        TelemetryFieldSpec("EFFORT_RATIO", "Effort Ratio", FieldValueType.NUMBER, TelemetryCategory.CARD_7_ORDER_FLOW, 0.0, 10.0),
+        TelemetryFieldSpec("EFFORT_PACE", "Effort Pace", FieldValueType.NUMBER, TelemetryCategory.CARD_7_ORDER_FLOW, 0.0, 10.0),
+        TelemetryFieldSpec("CLOSED_EFFORT_RATIO", "Closed Effort Ratio", FieldValueType.NUMBER, TelemetryCategory.CARD_7_ORDER_FLOW, 0.0, 10.0),
+        TelemetryFieldSpec("FLOW_REGIME", "Order Flow Regime", FieldValueType.ENUM, TelemetryCategory.CARD_7_ORDER_FLOW, enumOptions = FLOW_REGIMES),
 
-        // Campaign / Card 8
-        TelemetryFieldSpec("TRADE", "Tradeability Score", FieldValueType.NUMBER, TelemetryCategory.CAMPAIGN_CARD8, 0.0, 100.0),
-        TelemetryFieldSpec("CONFIRMED_STAGE", "Confirmed Stage", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = CONFIRMED_STAGES),
-        TelemetryFieldSpec("BEAR_SUB_STAGE", "Bear Sub-Stage", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = BEAR_SUB_STAGES),
-        TelemetryFieldSpec("CONSENSUS", "Flow Consensus", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = CONSENSUS_STATES),
-        TelemetryFieldSpec("INTENT", "Market Intent", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = INTENT_STATES),
-        TelemetryFieldSpec("TRADEABILITY_TIER", "Tradeability Tier", FieldValueType.ENUM, TelemetryCategory.CAMPAIGN_CARD8, enumOptions = TRADEABILITY_TIERS),
+        // Card 8 (Flow Consensus) — 8
+        TelemetryFieldSpec("STRUCT", "Structural Score", FieldValueType.NUMBER, TelemetryCategory.CARD_8_CONSENSUS, 0.0, 100.0),
+        TelemetryFieldSpec("TACT", "Tactical Score", FieldValueType.NUMBER, TelemetryCategory.CARD_8_CONSENSUS, 0.0, 100.0),
+        TelemetryFieldSpec("INV", "Inventory Score", FieldValueType.NUMBER, TelemetryCategory.CARD_8_CONSENSUS, 0.0, 100.0),
+        TelemetryFieldSpec("CROWD", "Crowding Risk", FieldValueType.NUMBER, TelemetryCategory.CARD_8_CONSENSUS, 0.0, 100.0),
+        TelemetryFieldSpec("TRADE", "Tradeability Score", FieldValueType.NUMBER, TelemetryCategory.CARD_8_CONSENSUS, 0.0, 100.0),
+        TelemetryFieldSpec("CONSENSUS", "Flow Consensus", FieldValueType.ENUM, TelemetryCategory.CARD_8_CONSENSUS, enumOptions = CONSENSUS_STATES),
+        TelemetryFieldSpec("INTENT", "Market Intent", FieldValueType.ENUM, TelemetryCategory.CARD_8_CONSENSUS, enumOptions = INTENT_STATES),
+        TelemetryFieldSpec("TRADEABILITY_TIER", "Tradeability Tier", FieldValueType.ENUM, TelemetryCategory.CARD_8_CONSENSUS, enumOptions = TRADEABILITY_TIERS),
 
-        // Context & Boolean Flags
-        TelemetryFieldSpec("VOL_SCALE", "VALT Vol Scale", FieldValueType.NUMBER, TelemetryCategory.CONTEXT, 0.0, 5.0),
-        TelemetryFieldSpec("RAW_INTENSITY", "VALT Raw Intensity %", FieldValueType.NUMBER, TelemetryCategory.CONTEXT, 0.0, 10.0, unit = "%"),
-        TelemetryFieldSpec("QUOTE_VOL_24H", "24h Quote Volume", FieldValueType.NUMBER, TelemetryCategory.CONTEXT, 0.0, 10_000_000_000.0),
-        TelemetryFieldSpec("IS_CLEAN_BULL", "Clean Early Bull", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("IS_CLEAN_BEAR", "Clean Early Bear", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("IS_A_PLUS_LONG", "A+ Long Signal", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("IS_A_PLUS_SHORT", "A+ Short Signal", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("IS_NEAR_EARLY_BULL", "Near Early Bull", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("IS_CHOPPY", "Choppy Market", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("IS_DEAD_MARKET", "VALT Dead Market", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("LONG_TRAP", "Long Trap Flag", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("SHORT_TRAP", "Short Trap Flag", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("LEVERAGED_STANDOFF", "Leveraged Standoff", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("IS_LEVERAGED_STANDOFF", "Leveraged Standoff (Card8)", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("SQUEEZE_RISK", "Squeeze Risk Flag", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT),
-        TelemetryFieldSpec("HAS_SQUEEZE_RISK", "Has Squeeze Risk", FieldValueType.BOOLEAN, TelemetryCategory.CONTEXT)
+        // VALT (Volatility) — 4
+        TelemetryFieldSpec("VOL_SCALE", "VALT Vol Scale", FieldValueType.NUMBER, TelemetryCategory.VALT, 0.0, 5.0),
+        TelemetryFieldSpec("RAW_INTENSITY", "VALT Raw Intensity %", FieldValueType.NUMBER, TelemetryCategory.VALT, 0.0, 10.0, unit = "%"),
+        TelemetryFieldSpec("LATEST_MOVE_PCT", "Latest Raw Move %", FieldValueType.NUMBER, TelemetryCategory.VALT, -10.0, 10.0, unit = "%"),
+        TelemetryFieldSpec("IS_DEAD_MARKET", "VALT Dead Market", FieldValueType.BOOLEAN, TelemetryCategory.VALT),
+
+        // Stage & Flags — 14 (12 visible + 2 hidden alias duplicates)
+        TelemetryFieldSpec("CONFIRMED_STAGE", "Confirmed Stage", FieldValueType.ENUM, TelemetryCategory.STAGE_FLAGS, enumOptions = CONFIRMED_STAGES),
+        TelemetryFieldSpec("BEAR_SUB_STAGE", "Bear Sub-Stage", FieldValueType.ENUM, TelemetryCategory.STAGE_FLAGS, enumOptions = BEAR_SUB_STAGES),
+        TelemetryFieldSpec("IS_CLEAN_BULL", "Clean Early Bull", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("IS_CLEAN_BEAR", "Clean Early Bear", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("IS_A_PLUS_LONG", "A+ Long Signal", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("IS_A_PLUS_SHORT", "A+ Short Signal", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("IS_NEAR_EARLY_BULL", "Near Early Bull", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("IS_CHOPPY", "Choppy Market", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("LONG_TRAP", "Long Trap Flag", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("SHORT_TRAP", "Short Trap Flag", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("LEVERAGED_STANDOFF", "Leveraged Standoff", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("SQUEEZE_RISK", "Squeeze Risk Flag", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS),
+        TelemetryFieldSpec("IS_LEVERAGED_STANDOFF", "Leveraged Standoff (Card8)", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS, hiddenFromPicker = true),
+        TelemetryFieldSpec("HAS_SQUEEZE_RISK", "Has Squeeze Risk", FieldValueType.BOOLEAN, TelemetryCategory.STAGE_FLAGS, hiddenFromPicker = true),
+
+        // Row Context — 4
+        TelemetryFieldSpec("LIVE_PRICE", "Live Price", FieldValueType.NUMBER, TelemetryCategory.ROW_CONTEXT, 0.0, 150_000.0),
+        TelemetryFieldSpec("CHANGE_24H_PCT", "24h Change %", FieldValueType.NUMBER, TelemetryCategory.ROW_CONTEXT, -50.0, 50.0, unit = "%"),
+        TelemetryFieldSpec("QUOTE_VOL_24H", "24h Quote Volume", FieldValueType.NUMBER, TelemetryCategory.ROW_CONTEXT, 0.0, 10_000_000_000.0),
+        TelemetryFieldSpec("BAR_ELAPSED_RATIO", "Bar Elapsed Ratio", FieldValueType.NUMBER, TelemetryCategory.ROW_CONTEXT, 0.0, 1.0)
     )
+
+    val PICKER_FIELDS: List<TelemetryFieldSpec> = ALL.filter { !it.hiddenFromPicker }
+
+    val HIDDEN_ALIAS_FIELDS: Set<String> = ALL.filter { it.hiddenFromPicker }.mapTo(LinkedHashSet()) { it.id }
 
     private val BY_ID: Map<String, TelemetryFieldSpec> = ALL.associateBy { it.id }
 
-    /**
-     * Fields kept visible in Method 3 drafts for optional opt-in, but unchecked by default:
-     * - `LIVE_PRICE` / `QUOTE_VOL_24H`: absolute scale locks incompatible with cross-symbol testing.
-     * - `BUY_SHARE_PCT` / `SELL_SHARE_PCT`: algebraic duplicates of `DELTA_PCT` (`50 ± Δ/2`).
-     */
-    val DEFAULT_DISABLED_IN_METHOD3: Set<String> = setOf(
-        "LIVE_PRICE",
-        "QUOTE_VOL_24H",
-        "BUY_SHARE_PCT",
-        "SELL_SHARE_PCT"
+    val CORE_V5_PRESET_IDS: List<String> = listOf(
+        "CONFIRMED_STAGE",
+        "OI_REGIME",
+        "FLOW_REGIME",
+        "STRUCT",
+        "TACT",
+        "IS_DEAD_MARKET"
     )
 
-    val QUIET_DEFAULT_ENUM_VALUES: Set<String> = setOf("NONE", "NEUTRAL")
+    val OI_FLOW_PRESET_IDS: List<String> = listOf(
+        "OI_DELTA_PCT",
+        "OI_REGIME",
+        "DELTA_PCT",
+        "FLOW_REGIME",
+        "SMPE_RATIO"
+    )
 
     fun find(fieldId: String): TelemetryFieldSpec? = BY_ID[fieldId]
 
-    fun byCategory(): Map<TelemetryCategory, List<TelemetryFieldSpec>> =
-        TelemetryCategory.entries.associateWith { cat -> ALL.filter { it.category == cat } }
+    fun numericField(fieldId: String): NumericField? =
+        NumericField.entries.firstOrNull { it.name == fieldId }
+
+    fun enumField(fieldId: String): EnumField? =
+        EnumField.entries.firstOrNull { it.name == fieldId }
+
+    fun booleanField(fieldId: String): BooleanField? =
+        BooleanField.entries.firstOrNull { it.name == fieldId }
+
+    fun byCategory(includeHiddenAliases: Boolean = false): Map<TelemetryCategory, List<TelemetryFieldSpec>> {
+        val src = if (includeHiddenAliases) ALL else PICKER_FIELDS
+        return TelemetryCategory.entries.associateWith { cat -> src.filter { it.category == cat } }
+    }
 
     fun isRuleCompatible(fieldId: String): Boolean = fieldId in BY_ID
 
-    /**
-     * True for low-information "quiet market" defaults (`boolean == false` or `NONE`/`NEUTRAL` enums)
-     * that ~80–100% of bars satisfy automatically — used by Method 3's one-tap Prune Quiet helper.
-     */
-    fun isQuietDefaultCondition(c: RuleCondition): Boolean = when (c.fieldType) {
-        FieldValueType.BOOLEAN -> c.booleanValue == false
-        FieldValueType.ENUM -> c.op == ConditionOp.EQ &&
-            c.enumValue?.trim()?.uppercase() in QUIET_DEFAULT_ENUM_VALUES
-        FieldValueType.NUMBER -> false
-    }
+    fun allowedNumericOps(): List<NumericOp> = NumericOp.entries.toList()
+    fun allowedEnumOps(): List<EnumOp> = EnumOp.entries.toList()
+    fun allowedBooleanOps(): List<BooleanOp> = BooleanOp.entries.toList()
 
     /**
-     * Unit-aware default `[min, max]` band for Method 3 numeric drafts.
-     * Prevents raw relative `±5%` from collapsing near-zero oscillators (e.g., `OI_DELTA_PCT = -0.34%`).
+     * Unit-aware tolerance band used by [LegacyRuleMigrationAdapter] when translating legacy
+     * v1 `APPROX_EQ` conditions into Scanner-parity `[GTE(lo), LTE(hi)]` pairs.
      */
-    fun defaultBandFor(fieldId: String, value: Double): Pair<Double, Double> {
+    fun legacyApproxBandFor(fieldId: String, value: Double): Pair<Double, Double> {
         fun clampBand(delta: Double, loBound: Double? = null, hiBound: Double? = null): Pair<Double, Double> {
             val lo = loBound?.let { (value - delta).coerceAtLeast(it) } ?: (value - delta)
             val hi = hiBound?.let { (value + delta).coerceAtMost(it) } ?: (value + delta)
             return if (lo <= hi) lo to hi else hi to lo
         }
         return when (fieldId) {
-            "STRUCT", "TACT", "INV", "CROWD", "TRADE", "BUY_SHARE_PCT", "SELL_SHARE_PCT" ->
-                clampBand(5.0, 0.0, 100.0)
-            "SR_RANGE_POS_50", "SR_RANGE_POS_20", "CLOSED_5M_SR_RANGE_POS_50", "BAR_ELAPSED_RATIO" ->
-                clampBand(0.10, 0.0, 1.0)
-            "PAZ_BLEND_AB" ->
-                clampBand(0.15, -1.0, 1.0)
-            "OI_DELTA_PCT", "CLOSED_5M_OI_DELTA_PCT", "RET_1_PCT", "LATEST_MOVE_PCT",
-            "SR_DIST_TO_LOW_20_PCT", "CLOSED_5M_SR_DIST_TO_LOW_20_PCT" ->
-                clampBand(0.25)
-            "OI_20B_PCT", "CLOSED_5M_OI_20B_PCT", "RANGE_WIDTH_20_PCT" ->
-                clampBand(0.50)
-            "DELTA_PCT", "CLOSED_DELTA_PCT" ->
-                clampBand(5.0, -100.0, 100.0)
-            "CHANGE_24H_PCT" ->
-                clampBand(2.0)
-            "MARK_INDEX_BASIS", "FUNDING_RATE" ->
-                clampBand(0.02)
-            "OI_DELTA_STREAK_SCANS" ->
-                clampBand(1.0)
-            "SMPE_RATIO", "EFFORT_RATIO", "EFFORT_PACE", "CLOSED_EFFORT_RATIO", "MAX_CLOSED_EFFORT_RATIO_20" ->
-                clampBand(maxOf(kotlin.math.abs(value) * 0.15, 0.15), 0.0, null)
+            "STRUCT", "TACT", "INV", "CROWD", "TRADE" -> clampBand(5.0, 0.0, 100.0)
+            "BAR_ELAPSED_RATIO" -> clampBand(0.10, 0.0, 1.0)
+            "OI_DELTA_PCT", "LATEST_MOVE_PCT" -> clampBand(0.25)
+            "OI_20B_PCT" -> clampBand(0.50)
+            "DELTA_PCT" -> clampBand(5.0, -100.0, 100.0)
+            "CHANGE_24H_PCT" -> clampBand(2.0)
+            "MARK_INDEX_BASIS", "FUNDING_RATE" -> clampBand(0.02)
+            "OI_DELTA_STREAK_SCANS" -> clampBand(1.0)
+            "SMPE_RATIO", "EFFORT_RATIO", "EFFORT_PACE", "CLOSED_EFFORT_RATIO" ->
+                clampBand(maxOf(abs(value) * 0.15, 0.15), 0.0, null)
             "VOL_SCALE", "RAW_INTENSITY" ->
-                clampBand(maxOf(kotlin.math.abs(value) * 0.15, 0.05), 0.0, null)
+                clampBand(maxOf(abs(value) * 0.15, 0.05), 0.0, null)
             else ->
-                clampBand(maxOf(kotlin.math.abs(value) * 0.05, 1e-6))
+                clampBand(maxOf(abs(value) * 0.05, 1e-6))
         }
-    }
-
-    fun allowedOperatorsFor(type: FieldValueType): List<ConditionOp> = when (type) {
-        FieldValueType.NUMBER -> listOf(
-            ConditionOp.GT,
-            ConditionOp.GTE,
-            ConditionOp.LT,
-            ConditionOp.LTE,
-            ConditionOp.EQ,
-            ConditionOp.NEQ,
-            ConditionOp.BETWEEN,
-            ConditionOp.APPROX_EQ
-        )
-        FieldValueType.ENUM -> listOf(
-            ConditionOp.EQ,
-            ConditionOp.NEQ,
-            ConditionOp.IN
-        )
-        FieldValueType.BOOLEAN -> listOf(
-            ConditionOp.EQ
-        )
     }
 }

@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,7 +17,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -61,14 +64,13 @@ import com.siam.dmiatrl2.core.harvester.AllowedExportType
 import com.siam.dmiatrl2.core.harvester.OutcomeStatus
 import com.siam.dmiatrl2.core.harvester.ResearchFilterState
 import com.siam.dmiatrl2.core.harvester.ResearchListFilters
-import com.siam.dmiatrl2.core.rules.ConditionOp
+import com.siam.dmiatrl2.core.rules.AlertAction
 import com.siam.dmiatrl2.core.rules.EvaluationSource
-import com.siam.dmiatrl2.core.rules.FieldValueType
-import com.siam.dmiatrl2.core.rules.ResearchRule
+import com.siam.dmiatrl2.core.rules.LeanRulePreset
+import com.siam.dmiatrl2.core.rules.RecordEventAction
 import com.siam.dmiatrl2.core.rules.RuleDirection
 import com.siam.dmiatrl2.core.rules.RuleEvaluationRunReport
-import com.siam.dmiatrl2.core.rules.RuleLogicOp
-import com.siam.dmiatrl2.core.rules.RuleMatchMode
+import com.siam.dmiatrl2.core.rules.TagEventAction
 import com.siam.dmiatrl2.core.rules.TelemetryCategory
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
 import com.siam.dmiatrl2.core.market.MarketUniverseSelector
@@ -464,12 +466,21 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                 }
             }
         }
+        if (state.validationWarnings.isNotEmpty()) {
+            Surface(shape = RoundedCornerShape(6.dp), color = WarnAmber.copy(alpha = 0.14f), border = BorderStroke(1.dp, WarnAmber)) {
+                Column(modifier = Modifier.padding(8.dp)) {
+                    state.validationWarnings.forEach { w ->
+                        Text("⚠ $w", color = WarnAmber, fontSize = 9.5.sp)
+                    }
+                }
+            }
+        }
 
         when (state.editorMode) {
             RuleEditorMode.LIST -> {
                 if (state.rules.isEmpty()) {
                     Text(
-                        "No saved rules yet. Use JSON Editor, Visual Builder, or Telemetry-Based Creation (saves DISABLED by default).",
+                        "No saved rules yet. Use JSON Editor, Visual Builder, or From Telemetry (saves DISABLED by default).",
                         color = TextSec, fontSize = 12.sp, modifier = Modifier.padding(vertical = 12.dp)
                     )
                 } else {
@@ -478,7 +489,7 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = PanelDark,
-                                border = BorderStroke(1.dp, BorderDark),
+                                border = BorderStroke(1.dp, if (r.migrationWarnings.isNotEmpty()) WarnAmber else BorderDark),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -487,19 +498,35 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                                         DirectionBadge(r.direction)
                                         Switch(checked = r.enabled, onCheckedChange = { viewModel.toggleRuleEnabled(r) })
                                     }
-                                    val modeLbl = if (r.matchMode == RuleMatchMode.SIMILARITY) "SIM>=${r.minMatchPct}%" else "EXACT"
+                                    val allN = r.rule.conditions.all.size
+                                    val anyN = r.rule.conditions.any.size
                                     Text(
-                                        "rev.${r.revision} · $modeLbl · ${r.authoringPath.label} · TF=${r.timeframeScope?.label ?: "ANY"} · ${r.groups.sumOf { it.conditions.count { c -> c.enabled } }} conds" +
-                                            (r.provenance?.relativeStepLabel?.let { " · from $it" } ?: ""),
+                                        "rev.${r.revision} · EXACT · ${r.authoringPath.label} · TF=${r.timeframeScope?.label ?: "ANY"} · ALL:$allN ANY:$anyN" +
+                                            (r.metadata.provenance?.relativeStepLabel?.let { " · from $it" } ?: ""),
                                         color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace
                                     )
+                                    if (r.migrationWarnings.isNotEmpty()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(5.dp),
+                                            color = WarnAmber.copy(alpha = 0.14f),
+                                            border = BorderStroke(1.dp, WarnAmber.copy(alpha = 0.6f)),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text("Migration warning (auto-disabled for review):", color = WarnAmber, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                                                r.migrationWarnings.forEach { mw ->
+                                                    Text("• $mw", color = WarnAmber, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                                                }
+                                            }
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.LIVE_SNAPSHOTS) }) { Text("Run Local", fontSize = 10.sp, color = BullGreen) }
-                                        TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.PERSISTED_HARVEST) }) { Text("Replay Harvest", fontSize = 10.sp, color = WarnAmber) }
+                                        TextButton(onClick = { viewModel.runEvaluation(r, EvaluationSource.PERSISTED_HARVEST) }) { Text("Replay Snapshots", fontSize = 10.sp, color = WarnAmber) }
                                         TextButton(onClick = { viewModel.editExistingRule(r, asJson = false) }) { Text("Edit Visual", fontSize = 10.sp, color = AccentCyan) }
                                         TextButton(onClick = { viewModel.editExistingRule(r, asJson = true) }) { Text("Edit JSON", fontSize = 10.sp, color = TextPri) }
                                         TextButton(onClick = { viewModel.duplicateRule(r) }) { Text("Duplicate", fontSize = 10.sp, color = BullGreen) }
@@ -516,7 +543,7 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
 
             RuleEditorMode.JSON_EDITOR -> {
                 Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Method 1: Manual JSON Editor (canonical ResearchRule)", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text("Method 1: Scanner-Compatible TelemetryRule JSON (NO local metadata / PaperBot)", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     OutlinedTextField(
                         value = state.jsonDraftText,
                         onValueChange = viewModel::updateJsonText,
@@ -540,49 +567,61 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
 
 @Composable
 private fun VisualBuilderBody(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
-    val draft = state.draftRule
-    var showAddFieldForGroup by remember { mutableStateOf<String?>(null) }
-    var cooldownText by remember(draft.id) { mutableStateOf(draft.cooldownScans.toString()) }
-    var horizonText by remember(draft.id) { mutableStateOf(draft.trackOutcomeMinutes.toString()) }
+    val record = state.draftRecord
+    val rule = record.rule
+    val meta = record.metadata
+    var showAddFieldForSlot by remember { mutableStateOf<ConditionSlot?>(null) }
+    var cooldownText by remember(rule.id) { mutableStateOf(rule.cooldownScans.toString()) }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Method 2: Visual Builder", color = BullGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Text(
+                "Visual Builder (${meta.authoringPath.label})",
+                color = BullGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)
+            )
             Surface(
                 shape = RoundedCornerShape(4.dp),
-                color = if (draft.enabled) BullGreen.copy(alpha = 0.16f) else BorderDark,
-                border = BorderStroke(1.dp, if (draft.enabled) BullGreen else TextSec.copy(alpha = 0.4f))
+                color = if (rule.enabled) BullGreen.copy(alpha = 0.16f) else BorderDark,
+                border = BorderStroke(1.dp, if (rule.enabled) BullGreen else TextSec.copy(alpha = 0.4f))
             ) {
                 Text(
-                    if (draft.enabled) "ENABLED" else "DISABLED",
-                    color = if (draft.enabled) BullGreen else TextSec,
+                    if (rule.enabled) "ENABLED" else "DISABLED",
+                    color = if (rule.enabled) BullGreen else TextSec,
                     fontSize = 9.sp, fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                 )
             }
         }
+        if (meta.migrationWarnings.isNotEmpty()) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = WarnAmber.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, WarnAmber),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Legacy migration warning:", color = WarnAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    meta.migrationWarnings.forEach { w -> Text("• $w", color = WarnAmber, fontSize = 9.sp) }
+                }
+            }
+        }
         OutlinedTextField(
-            value = draft.name,
+            value = rule.name,
             onValueChange = { name -> viewModel.updateDraftRule { it.copy(name = name) } },
             label = { Text("Rule Name") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
-        DirectionAndScopeRow(draft.direction, draft.timeframeScope, draft.rootLogic,
-            onDirection = { d -> viewModel.updateDraftRule { it.copy(direction = d) } },
-            onTimeframe = { tf -> viewModel.updateDraftRule { it.copy(timeframeScope = tf) } },
-            onLogic = { l -> viewModel.updateDraftRule { it.copy(rootLogic = l) } }
+        DirectionAndScopeRow(
+            direction = meta.direction,
+            tf = rule.resolvedTimeframeScope(),
+            onDirection = { d -> viewModel.updateDraftMetadata { it.copy(direction = d) } },
+            onTimeframe = { tf -> viewModel.updateDraftRule { it.copy(timeframeFilter = tf?.apiValue) } }
         )
         SymbolScopeToggleRow(
-            symbolScope = draft.symbolScope,
-            sourceSymbol = draft.provenance?.symbol,
-            onChange = { next -> viewModel.updateDraftRule { it.copy(symbolScope = next) } }
-        )
-        MatchModeSelectorRow(
-            matchMode = draft.matchMode,
-            minMatchPct = draft.minMatchPct,
-            onMode = { mode -> viewModel.updateDraftRule { it.copy(matchMode = mode) } },
-            onMinPct = { pct -> viewModel.updateDraftRule { it.copy(minMatchPct = pct) } }
+            symbolScope = meta.symbolScope,
+            sourceSymbol = meta.provenance?.symbol,
+            onChange = { next -> viewModel.updateDraftMetadata { it.copy(symbolScope = next) } }
         )
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
@@ -591,85 +630,88 @@ private fun VisualBuilderBody(state: RuleStudioUiState, viewModel: RuleStudioVie
                     cooldownText = raw
                     raw.toIntOrNull()?.let { v -> viewModel.updateDraftRule { r -> r.copy(cooldownScans = v) } }
                 },
-                label = { Text("Cooldown", fontSize = 9.sp) },
+                label = { Text("Cooldown (scans)", fontSize = 9.sp) },
                 singleLine = true,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.width(130.dp)
             )
-            OutlinedTextField(
-                value = horizonText,
-                onValueChange = { raw ->
-                    horizonText = raw
-                    raw.toIntOrNull()?.let { v -> viewModel.updateDraftRule { r -> r.copy(trackOutcomeMinutes = v) } }
-                },
-                label = { Text("Horizon (m)", fontSize = 9.sp) },
-                singleLine = true,
-                modifier = Modifier.weight(1f)
-            )
-            Switch(checked = draft.enabled, onCheckedChange = { en -> viewModel.updateDraftRule { it.copy(enabled = en) } })
+            meta.provenance?.let { prov ->
+                Text(
+                    "Source: ${prov.source.label}" + (prov.symbol?.let { " · $it" } ?: "") + (prov.relativeStepLabel?.let { " [$it]" } ?: ""),
+                    color = AccentCyan, fontSize = 9.sp, modifier = Modifier.weight(1f)
+                )
+            } ?: Spacer(Modifier.weight(1f))
+            Switch(checked = rule.enabled, onCheckedChange = { en -> viewModel.updateDraftRule { it.copy(enabled = en) } })
         }
 
-        // Groups with explicit AND/OR combinators
-        draft.groups.forEachIndexed { idx, grp ->
-            if (idx > 0) {
-                Text("── ${draft.rootLogic.name} ──", color = WarnAmber, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.CenterHorizontally))
-            }
+        // ALL / ANY condition slots matching Scanner ConditionGroup(all, any)
+        listOf(ConditionSlot.ALL to rule.conditions.all, ConditionSlot.ANY to rule.conditions.any).forEach { (slot, list) ->
             Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Group ${idx + 1}", color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        RuleLogicOp.entries.forEach { logic ->
-                            val sel = grp.logic == logic
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = if (sel) WarnAmber.copy(alpha = 0.22f) else BgDark,
-                                border = BorderStroke(1.dp, if (sel) WarnAmber else BorderDark),
-                                modifier = Modifier.clickable { viewModel.setGroupLogic(grp.id, logic) }
-                            ) {
-                                Text(logic.name, color = if (sel) WarnAmber else TextSec, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp))
-                            }
-                        }
-                        if (draft.groups.size > 1) {
-                            IconButton(onClick = { viewModel.removeGroup(grp.id) }) {
-                                Icon(Icons.Default.Delete, contentDescription = "Remove group", tint = BearRed)
-                            }
-                        }
-                    }
-
-                    grp.conditions.forEach { c ->
-                        InlineConditionEditor(
-                            condition = c,
-                            rawError = state.rawConditionErrors[c.id],
-                            onToggleEnabled = { viewModel.toggleCondition(grp.id, c.id) },
-                            onUpdate = { transform -> viewModel.updateCondition(grp.id, c.id, transform) },
-                            onRawError = { err -> viewModel.setConditionRawError(c.id, err) },
-                            onRemove = { viewModel.removeCondition(grp.id, c.id) }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (slot == ConditionSlot.ALL) "ALL — every condition must pass (${list.size})"
+                            else "ANY — at least one must pass (${list.size})",
+                            color = if (slot == ConditionSlot.ALL) AccentCyan else WarnAmber,
+                            fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f)
                         )
                     }
-
-                    OutlinedButton(onClick = { showAddFieldForGroup = grp.id }) {
-                        Text("+ Add Condition", fontSize = 10.sp, color = AccentCyan)
+                    list.forEachIndexed { idx, c ->
+                        val errKey = "${slot.name}:$idx"
+                        InlineConditionEditor(
+                            condition = c,
+                            rawError = state.rawConditionErrors[errKey],
+                            onUpdate = { transform -> viewModel.updateCondition(slot, idx, transform) },
+                            onRawError = { err -> viewModel.setConditionRawError(errKey, err) },
+                            onRemove = { viewModel.removeCondition(slot, idx) }
+                        )
                     }
-                    DropdownMenu(expanded = showAddFieldForGroup == grp.id, onDismissRequest = { showAddFieldForGroup = null }) {
-                        TelemetryFieldCatalog.ALL.forEach { spec ->
-                            DropdownMenuItem(
-                                text = { Text("${spec.category.label} · ${spec.label}", fontSize = 11.sp) },
-                                onClick = {
-                                    showAddFieldForGroup = null
-                                    viewModel.addConditionFromCatalog(spec.id, targetGroupId = grp.id)
-                                }
-                            )
+                    Box {
+                        OutlinedButton(onClick = { showAddFieldForSlot = slot }) {
+                            Text("+ Add to ${slot.label}", fontSize = 10.sp, color = if (slot == ConditionSlot.ALL) AccentCyan else WarnAmber)
+                        }
+                        DropdownMenu(expanded = showAddFieldForSlot == slot, onDismissRequest = { showAddFieldForSlot = null }) {
+                            TelemetryFieldCatalog.PICKER_FIELDS.forEach { spec ->
+                                DropdownMenuItem(
+                                    text = { Text("${spec.category.label} · ${spec.label}", fontSize = 10.5.sp) },
+                                    onClick = {
+                                        showAddFieldForSlot = null
+                                        viewModel.addConditionFromCatalog(spec.id, slot)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { viewModel.addGroup(RuleLogicOp.AND) }) { Text("+ AND Group", fontSize = 10.sp, color = AccentCyan) }
-            OutlinedButton(onClick = { viewModel.addGroup(RuleLogicOp.OR) }) { Text("+ OR Group", fontSize = 10.sp, color = WarnAmber) }
+        // Actions (Alert / Record / Tag — NO PaperBotAction)
+        Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Actions (${rule.actions.size}) — no PaperBot", color = BullGreen, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                rule.actions.forEachIndexed { idx, act ->
+                    RuleActionEditorRow(
+                        action = act,
+                        onUpdate = { transform -> viewModel.updateAction(idx, transform) },
+                        onRemove = { viewModel.removeAction(idx) }
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    OutlinedButton(onClick = { viewModel.addAction(AlertAction(title = rule.name.ifBlank { "Rule Alert" })) }) {
+                        Text("+ Alert", fontSize = 10.sp, color = WarnAmber)
+                    }
+                    OutlinedButton(onClick = { viewModel.addAction(RecordEventAction(tag = "RESEARCH", includeHistoryScans = 10)) }) {
+                        Text("+ Record", fontSize = 10.sp, color = AccentCyan)
+                    }
+                    OutlinedButton(onClick = { viewModel.addAction(TagEventAction(tag = "RESEARCH", trackOutcomeMinutes = 60)) }) {
+                        Text("+ Tag Outcome", fontSize = 10.sp, color = BullGreen)
+                    }
+                }
+            }
         }
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { viewModel.saveCurrentDraft() }) { Text("Save ResearchRule") }
+            Button(onClick = { viewModel.saveCurrentDraft() }) { Text("Save TelemetryRule") }
             OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.JSON_EDITOR) }) { Text("Inspect JSON", fontSize = 11.sp) }
         }
     }
@@ -677,15 +719,14 @@ private fun VisualBuilderBody(state: RuleStudioUiState, viewModel: RuleStudioVie
 
 @Composable
 private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
-    val draft = state.draftRule
-    var query by remember { mutableStateOf("") }
+    val session = state.captureSession
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Method 3: Telemetry-Based Creation (ALWAYS saves DISABLED)", color = WarnAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-        if (draft.groups.all { it.conditions.isEmpty() }) {
-            Text("Pick an observation to auto-load all compatible telemetry fields grouped by category:", color = TextSec, fontSize = 11.sp)
+        Text("From Telemetry — Lean Opt-In Picker (0 checked by default)", color = WarnAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        if (session == null) {
+            Text("Pick a local snapshot (or use Chart → Create Rule, or tap any trajectory row):", color = TextSec, fontSize = 11.sp)
             val sources = (state.liveSnapshots + state.importedSnapshots).take(12)
             if (sources.isEmpty()) {
-                Text("No local V5 or imported ML Harvest rows yet. Tap Scan Once in Rules or import a CSV/ZIP in ML Harvest.", color = TextSec, fontSize = 11.sp)
+                Text("No local V5 or persisted snapshots yet. Tap Scan Once in Rules or select a candle on the chart.", color = TextSec, fontSize = 11.sp)
             } else {
                 sources.forEach { snap ->
                     Surface(
@@ -700,92 +741,132 @@ private fun TelemetryMethod3Body(state: RuleStudioUiState, viewModel: RuleStudio
                 }
             }
         } else {
+            Text(
+                "Source: ${session.symbol} ${session.timeframe?.label ?: ""} · ${session.provenance.label}" +
+                    (session.relativeStepLabel?.let { " [$it]" } ?: "") +
+                    " · Scope defaults to All Symbols · ALWAYS saves DISABLED",
+                color = AccentCyan, fontSize = 9.5.sp
+            )
             OutlinedTextField(
-                value = draft.name,
-                onValueChange = { name -> viewModel.updateDraftRule { it.copy(name = name) } },
-                label = { Text("Draft Rule Name") }, singleLine = true, modifier = Modifier.fillMaxWidth()
+                value = state.pickerDraftName,
+                onValueChange = viewModel::setPickerDraftName,
+                label = { Text("Draft Rule Name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
             )
-            DirectionAndScopeRow(draft.direction, draft.timeframeScope, draft.rootLogic,
-                onDirection = { d -> viewModel.updateDraftRule { it.copy(direction = d) } },
-                onTimeframe = { tf -> viewModel.updateDraftRule { it.copy(timeframeScope = tf) } },
-                onLogic = { l -> viewModel.updateDraftRule { it.copy(rootLogic = l) } }
-            )
-            SymbolScopeToggleRow(
-                symbolScope = draft.symbolScope,
-                sourceSymbol = draft.provenance?.symbol,
-                onChange = { next -> viewModel.updateDraftRule { it.copy(symbolScope = next) } }
-            )
-            MatchModeSelectorRow(
-                matchMode = draft.matchMode,
-                minMatchPct = draft.minMatchPct,
-                onMode = { mode -> viewModel.updateDraftRule { it.copy(matchMode = mode) } },
-                onMinPct = { pct -> viewModel.updateDraftRule { it.copy(minMatchPct = pct) } }
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = query, onValueChange = { query = it },
-                    label = { Text("Filter fields (keeps selections)") }, singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedButton(onClick = { viewModel.pruneQuietDefaultConditions() }) {
-                    Text("Prune Quiet", fontSize = 10.sp, color = WarnAmber)
-                }
-            }
-            val totalSelected = draft.groups.sumOf { g -> g.conditions.count { it.enabled } }
-            val scopeNote = if (draft.symbolScope.isNullOrBlank()) "All Symbols (cross-symbol)" else "Only ${draft.symbolScope}"
-            val modeNote = if (draft.matchMode == RuleMatchMode.SIMILARITY) "SIM >= ${draft.minMatchPct}%" else "EXACT"
-            Text(
-                "Selected: $totalSelected · $modeNote · Scope: $scopeNote · Provenance: ${draft.provenance?.source?.label ?: "?"}${draft.provenance?.symbol?.let { " ($it)" } ?: ""}${draft.provenance?.relativeStepLabel?.let { " [$it]" } ?: ""}",
-                color = AccentCyan,
-                fontSize = 10.sp
-            )
-            Text(
-                "Note: LIVE_PRICE, QUOTE_VOL_24H & BUY/SELL_SHARE_PCT start unchecked for cross-symbol testing. Numeric bands use unit-aware BETWEEN ranges.",
-                color = WarnAmber,
-                fontSize = 9.sp
-            )
-
-            val q = query.trim().lowercase(Locale.US)
-            draft.groups.forEach { grp ->
-                val rawCat = grp.id.removePrefix("grp-").replace('_', ' ').uppercase(Locale.US)
-                val catLabel = if (rawCat.all { it.isDigit() }) "GROUP $rawCat" else rawCat
-                val visible = grp.conditions.filter { c ->
-                    if (q.isEmpty()) true else {
-                        val lbl = TelemetryFieldCatalog.find(c.fieldId)?.label?.lowercase(Locale.US).orEmpty()
-                        c.fieldId.lowercase(Locale.US).contains(q) || lbl.contains(q)
+            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                RuleDirection.entries.forEach { d ->
+                    val sel = state.pickerDirection == d
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = if (sel) AccentCyan.copy(alpha = 0.2f) else BgDark,
+                        border = BorderStroke(1.dp, if (sel) AccentCyan else BorderDark),
+                        modifier = Modifier.clickable { viewModel.setPickerDirection(d) }
+                    ) {
+                        Text(d.label, color = if (sel) AccentCyan else TextSec, fontSize = 9.5.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                     }
                 }
-                if (visible.isNotEmpty()) {
+            }
+
+            // Lean 1-tap starter presets (4-6 headline fields) + Clear All
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LeanRulePreset.entries.forEach { preset ->
+                    OutlinedButton(onClick = { viewModel.applyLeanPreset(preset) }) {
+                        Text(preset.label, fontSize = 10.sp, color = BullGreen)
+                    }
+                }
+                TextButton(onClick = { viewModel.clearPickerSelection() }) {
+                    Text("Clear All", fontSize = 10.sp, color = BearRed)
+                }
+            }
+
+            OutlinedTextField(
+                value = state.pickerSearch,
+                onValueChange = viewModel::updatePickerSearch,
+                label = { Text("Search fields") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                TelemetryCategory.entries.forEach { cat ->
+                    val sel = state.pickerCategoryFilter == cat
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = if (sel) AccentCyan.copy(alpha = 0.2f) else BgDark,
+                        border = BorderStroke(1.dp, if (sel) AccentCyan else BorderDark),
+                        modifier = Modifier.clickable { viewModel.setPickerCategoryFilter(cat) }
+                    ) {
+                        Text(cat.label, color = if (sel) AccentCyan else TextSec, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp))
+                    }
+                }
+            }
+
+            Text(
+                "Checked: ${state.checkedCandidateIds.size} · Available: ${session.candidates.count { it.available }} · Missing: ${session.missingFields.size}",
+                color = WarnAmber, fontSize = 10.sp, fontFamily = FontFamily.Monospace
+            )
+
+            val q = state.pickerSearch.trim().lowercase(Locale.US)
+            TelemetryCategory.entries.forEach { cat ->
+                if (state.pickerCategoryFilter != null && state.pickerCategoryFilter != cat) return@forEach
+                val items = session.candidates.filter { cand ->
+                    cand.available && cand.spec.category == cat && (
+                        q.isEmpty() ||
+                            cand.spec.id.lowercase(Locale.US).contains(q) ||
+                            cand.spec.label.lowercase(Locale.US).contains(q)
+                        )
+                }
+                if (items.isNotEmpty()) {
                     Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
-                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(catLabel, color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                                TextButton(onClick = { viewModel.toggleGroupConditions(grp.id, true) }) { Text("All", fontSize = 9.sp) }
-                                TextButton(onClick = { viewModel.toggleGroupConditions(grp.id, false) }) { Text("None", fontSize = 9.sp) }
-                                TextButton(onClick = { viewModel.removeGroup(grp.id) }) { Text("Remove Group", fontSize = 9.sp, color = BearRed) }
-                            }
-                            visible.forEach { c ->
-                                InlineConditionEditor(
-                                    condition = c,
-                                    rawError = state.rawConditionErrors[c.id],
-                                    onToggleEnabled = { viewModel.toggleCondition(grp.id, c.id) },
-                                    onUpdate = { transform -> viewModel.updateCondition(grp.id, c.id, transform) },
-                                    onRawError = { err -> viewModel.setConditionRawError(c.id, err) },
-                                    onRemove = { viewModel.removeCondition(grp.id, c.id) },
-                                    compactWhenDisabled = true
-                                )
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(cat.label, color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            items.forEach { cand ->
+                                val checked = cand.spec.id in state.checkedCandidateIds
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { viewModel.toggleCandidateChecked(cand.spec.id) }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { viewModel.toggleCandidateChecked(cand.spec.id) },
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(cand.spec.label, color = if (checked) TextPri else TextSec, fontSize = 10.5.sp, fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal)
+                                        Text(cand.spec.id, color = TextSec, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
+                                    }
+                                    Text(cand.displayValue, color = if (checked) BullGreen else TextPri, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                }
                             }
                         }
                     }
                 }
             }
+
+            if (session.missingFields.isNotEmpty()) {
+                Surface(shape = RoundedCornerShape(6.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Unavailable / Missing (${session.missingFields.size}) — not selectable, never coerced to 0.0:", color = TextSec, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+                        Text(session.missingFields.joinToString(", "), color = BearRed.copy(alpha = 0.85f), fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { viewModel.saveCurrentDraft(forceDisabled = true) }) { Text("Save Disabled Draft") }
-                OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.JSON_EDITOR) }) { Text("Inspect JSON", fontSize = 11.sp) }
+                Button(onClick = { viewModel.buildDraftIntoVisualBuilder() }) {
+                    Text("Build in Visual Builder (${state.checkedCandidateIds.size})", fontSize = 11.sp)
+                }
+                OutlinedButton(onClick = { viewModel.setEditorMode(RuleEditorMode.LIST) }) {
+                    Text("Cancel", fontSize = 11.sp)
+                }
             }
         }
     }
@@ -991,8 +1072,7 @@ private fun EvaluationReportDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Evaluation Report: ${report.ruleName}", color = TextPri, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    val repMode = if (report.matchMode == RuleMatchMode.SIMILARITY) "SIM>=${report.minMatchPct}%" else "EXACT"
-                    Text("rev.${report.ruleRevision} · $repMode · ${report.source.label} · ${report.ruleDirection.label} · Scope: ${report.symbolScopeLabel}", color = AccentCyan, fontSize = 10.sp)
+                    Text("rev.${report.ruleRevision} · EXACT · ${report.source.label} · ${report.ruleDirection.label} · Scope: ${report.symbolScopeLabel}", color = AccentCyan, fontSize = 10.sp)
                 }
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close report", tint = TextSec) }
             }
@@ -1064,8 +1144,7 @@ private fun EvaluationReportDialog(
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text("${m.snapshot.symbol} · ${m.snapshot.timeframe}", color = TextPri, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                            val pctStr = String.format(Locale.US, "%.1f%%", m.matchPct)
-                                            Text("${m.matchedConditions}/${m.evaluatedConditions} ($pctStr) · ${m.snapshot.provenance.label}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                            Text("${m.matchedConditions}/${m.evaluatedConditions} passed · ${m.snapshot.provenance.label}", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                                         }
                                         OutlinedButton(onClick = {
                                             onJumpToChart(m.snapshot.symbol, m.snapshot.timeframe, m.snapshot.barOpenTimeMs)
@@ -1108,10 +1187,8 @@ private fun DirectionBadge(direction: RuleDirection) {
 private fun DirectionAndScopeRow(
     direction: RuleDirection,
     tf: ChartTimeframe?,
-    logic: RuleLogicOp,
     onDirection: (RuleDirection) -> Unit,
-    onTimeframe: (ChartTimeframe?) -> Unit,
-    onLogic: (RuleLogicOp) -> Unit
+    onTimeframe: (ChartTimeframe?) -> Unit
 ) {
     Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
         RuleDirection.entries.forEach { d ->
@@ -1126,17 +1203,6 @@ private fun DirectionAndScopeRow(
             }
         }
         Spacer(modifier = Modifier.padding(2.dp))
-        RuleLogicOp.entries.forEach { l ->
-            val sel = logic == l
-            Surface(
-                shape = RoundedCornerShape(5.dp),
-                color = if (sel) WarnAmber.copy(alpha = 0.2f) else BgDark,
-                border = BorderStroke(1.dp, if (sel) WarnAmber else BorderDark),
-                modifier = Modifier.clickable { onLogic(l) }
-            ) {
-                Text(l.name, color = if (sel) WarnAmber else TextSec, fontSize = 10.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
-            }
-        }
         ChartTimeframe.entries.forEach { candidate ->
             val sel = tf == candidate
             Surface(
@@ -1263,58 +1329,6 @@ private fun SymbolScopeToggleRow(
                     fontSize = 9.5.sp,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun MatchModeSelectorRow(
-    matchMode: RuleMatchMode,
-    minMatchPct: Int,
-    onMode: (RuleMatchMode) -> Unit,
-    onMinPct: (Int) -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text("Match:", color = TextSec, fontSize = 9.5.sp)
-        RuleMatchMode.entries.forEach { mode ->
-            val sel = matchMode == mode
-            val col = if (mode == RuleMatchMode.SIMILARITY) WarnAmber else AccentCyan
-            Surface(
-                shape = RoundedCornerShape(5.dp),
-                color = if (sel) col.copy(alpha = 0.2f) else BgDark,
-                border = BorderStroke(1.dp, if (sel) col else BorderDark),
-                modifier = Modifier.clickable { onMode(mode) }
-            ) {
-                Text(
-                    mode.label,
-                    color = if (sel) col else TextSec,
-                    fontSize = 9.5.sp,
-                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                )
-            }
-        }
-        if (matchMode == RuleMatchMode.SIMILARITY) {
-            ResearchRule.SIMILARITY_PCT_PRESETS.forEach { pct ->
-                val sel = minMatchPct == pct
-                Surface(
-                    shape = RoundedCornerShape(5.dp),
-                    color = if (sel) BullGreen.copy(alpha = 0.2f) else BgDark,
-                    border = BorderStroke(1.dp, if (sel) BullGreen else BorderDark),
-                    modifier = Modifier.clickable { onMinPct(pct) }
-                ) {
-                    Text(
-                        "≥$pct%",
-                        color = if (sel) BullGreen else TextSec,
-                        fontSize = 9.5.sp,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
-                }
             }
         }
     }

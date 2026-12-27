@@ -20,35 +20,27 @@ import java.io.ByteArrayOutputStream
 class RuleStudioAndExportTest {
 
     @Test
-    fun `Method 1 JSON Editor roundtrips canonical ResearchRule and validates errors`() {
-        val rule = ResearchRule(
+    fun `Method 1 JSON Editor roundtrips canonical TelemetryRule and validates errors`() {
+        val rule = TelemetryRule(
             id = "r1",
             name = "Struct High",
-            direction = RuleDirection.BULLISH,
-            authoringPath = AuthoringPath.JSON_EDITOR,
-            timeframeScope = ChartTimeframe.M15,
-            groups = listOf(
-                RuleConditionGroup(
-                    id = "g1",
-                    logic = RuleLogicOp.AND,
-                    conditions = listOf(
-                        RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GTE, numericValue = 65.0)
-                    )
-                )
+            timeframeFilter = ChartTimeframe.M15.apiValue,
+            conditions = ConditionGroup(
+                all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 65.0))
             )
         )
         val encoded = RuleJsonCodec.encode(rule)
         val decoded = RuleJsonCodec.decode(encoded).getOrThrow()
         assertEquals(rule.name, decoded.name)
-        assertEquals(RuleDirection.BULLISH, decoded.direction)
+        assertEquals(ChartTimeframe.M15, decoded.resolvedTimeframeScope())
         assertTrue(RuleValidator.validate(decoded).isValid)
 
-        val invalid = rule.copy(name = "", groups = emptyList())
+        val invalid = rule.copy(name = "", conditions = ConditionGroup())
         assertFalse(RuleValidator.validate(invalid).isValid)
     }
 
     @Test
-    fun `Method 3 Trajectory Row creates grouped disabled draft preserving exact step provenance`() {
+    fun `Trajectory Row seeds lean opt-in picker preserving exact step provenance`() {
         val tMinus3 = TrajectoryPoint(
             stepOffset = -3,
             role = TrajectoryRole.PRE,
@@ -65,33 +57,38 @@ class RuleStudioAndExportTest {
                 "NON_EXISTENT_FIELD" to 99.0,
                 "NAN_BAD" to Double.NaN
             ),
-            enumValues = mapOf("CONFIRMED_STAGE" to "EARLY_BULL"),
+            enumValues = mapOf("CONFIRMED_STAGE" to "EARLY BULL"),
             booleanValues = mapOf("IS_CLEAN_BULL" to true),
             missingFields = listOf("SMPE_RATIO")
         )
-        val draft = TelemetryToRuleBuilder.buildDraftFromTrajectoryPoint(
+        val session = LeanTelemetryDraftBuilder.sessionFromTrajectoryPoint(
             point = tMinus3,
             symbol = "BTCUSDT",
             timeframe = ChartTimeframe.M5,
-            eventId = "evt-42",
+            eventId = "evt-42"
+        )
+        val availIds = session.candidates.filter { it.available }.map { it.spec.id }.toSet()
+        assertTrue("STRUCT" in availIds)
+        assertTrue("OI_DELTA_PCT" in availIds)
+        assertTrue("DELTA_PCT" in availIds)
+        assertTrue("CONFIRMED_STAGE" in availIds)
+        assertTrue("IS_CLEAN_BULL" in availIds)
+        assertFalse("Missing SMPE_RATIO must never be selectable", "SMPE_RATIO" in availIds)
+        assertFalse("Unsupported field must never be selectable", "NON_EXISTENT_FIELD" in availIds)
+        assertFalse("NaN field must never be selectable", "NAN_BAD" in availIds)
+
+        val draft = LeanTelemetryDraftBuilder.buildRuleRecord(
+            session = session,
+            checkedFieldIds = setOf("STRUCT", "OI_DELTA_PCT", "CONFIRMED_STAGE"),
             direction = RuleDirection.BEARISH
         )
-        assertFalse("Method 3 must ALWAYS save disabled by default", draft.enabled)
+        assertFalse("Draft must ALWAYS start disabled", draft.enabled)
         assertEquals(AuthoringPath.TELEMETRY_SELECTION, draft.authoringPath)
         assertEquals(RuleDirection.BEARISH, draft.direction)
-        assertEquals("t-3", draft.provenance?.relativeStepLabel)
-        assertEquals("evt-42", draft.provenance?.sourceObservationId)
-        val allFieldIds = draft.groups.flatMap { it.conditions }.map { it.fieldId }.toSet()
-        assertTrue("STRUCT" in allFieldIds)
-        assertTrue("OI_DELTA_PCT" in allFieldIds)
-        assertTrue("DELTA_PCT" in allFieldIds)
-        assertTrue("CONFIRMED_STAGE" in allFieldIds)
-        assertTrue("IS_CLEAN_BULL" in allFieldIds)
-        assertFalse("Missing SMPE_RATIO must never be selected", "SMPE_RATIO" in allFieldIds)
-        assertFalse("Unsupported field must never be selected", "NON_EXISTENT_FIELD" in allFieldIds)
-        assertFalse("NaN field must never be selected", "NAN_BAD" in allFieldIds)
-        assertTrue("Draft must span multiple category groups", draft.groups.size >= 4)
-        assertTrue(RuleValidator.validate(draft).isValid)
+        assertEquals("t-3", draft.metadata.provenance?.relativeStepLabel)
+        assertEquals("evt-42", draft.metadata.provenance?.sourceObservationId)
+        assertEquals(3, draft.rule.conditions.all.size)
+        assertTrue(RuleValidator.validate(draft.rule).isValid)
     }
 
     @Test

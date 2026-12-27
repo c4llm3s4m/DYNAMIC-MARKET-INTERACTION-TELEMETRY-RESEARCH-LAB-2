@@ -4,8 +4,10 @@ import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.chart.HistoricalFundingPoint
 import com.siam.dmiatrl2.core.chart.OhlcvCandle
 import com.siam.dmiatrl2.core.chart.OiSample
+import com.siam.dmiatrl2.core.rules.LeanRulePreset
+import com.siam.dmiatrl2.core.rules.LeanTelemetryDraftBuilder
 import com.siam.dmiatrl2.core.rules.RuleDirection
-import com.siam.dmiatrl2.core.rules.TelemetryToRuleBuilder
+import com.siam.dmiatrl2.core.rules.fieldId
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import kotlinx.coroutines.runBlocking
@@ -151,17 +153,20 @@ class HistoricalTelemetryReconstructorTest {
         assertTrue(second.fromCache)
         assertEquals(first.snapshot.observationId, second.snapshot.observationId)
 
-        val draft = TelemetryToRuleBuilder.buildDraftFromSnapshot(first.snapshot, direction = RuleDirection.BEARISH)
+        val session = LeanTelemetryDraftBuilder.sessionFromSnapshot(first.snapshot)
+        // Missing fields must never be selectable or become rule conditions
+        assertFalse("MARK_INDEX_BASIS" in session.candidates.filter { it.available }.map { it.spec.id })
+        assertFalse("OI_DELTA_STREAK_SCANS" in session.candidates.filter { it.available }.map { it.spec.id })
+        val presetIds = LeanTelemetryDraftBuilder.presetFieldIds(LeanRulePreset.CORE_V5, session)
+        val draft = LeanTelemetryDraftBuilder.buildRuleRecord(session, presetIds, direction = RuleDirection.BEARISH)
         assertFalse(draft.enabled)
-        assertEquals(ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED, draft.provenance?.source)
-        assertEquals(target.closeTimeMs, draft.provenance?.referenceTimestampMs)
-        // Part 2: Method 3 defaults symbolScope to null (All Symbols) for cross-symbol testing,
-        // while preserving originating symbol strictly in provenance.
+        assertEquals(ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED, draft.metadata.provenance?.source)
+        assertEquals(target.closeTimeMs, draft.metadata.provenance?.referenceTimestampMs)
+        // Defaults symbolScope to null (All Symbols) while preserving originating symbol strictly in provenance.
         assertEquals(null, draft.symbolScope)
-        assertEquals("ADAUSDT", draft.provenance?.symbol)
+        assertEquals("ADAUSDT", draft.metadata.provenance?.symbol)
         assertEquals(ChartTimeframe.M15, draft.timeframeScope)
-        // Missing fields must never become rule conditions
-        val fieldIds = draft.groups.flatMap { g -> g.conditions.map { it.fieldId } }
+        val fieldIds = draft.rule.conditions.all.map { it.fieldId }
         assertFalse("MARK_INDEX_BASIS" in fieldIds)
         assertFalse("OI_DELTA_STREAK_SCANS" in fieldIds)
 

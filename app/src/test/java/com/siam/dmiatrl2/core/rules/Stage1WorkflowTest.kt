@@ -49,19 +49,17 @@ class Stage1WorkflowTest {
 
     @Test
     fun `EvaluationRunner tracks multi-symbol matches, missing-field skips, and cooldownScans`() {
-        val rule = ResearchRule(
-            id = "r-eval",
-            name = "High Struct",
-            enabled = false, // Disabled draft should still replay without mutating
-            direction = RuleDirection.BULLISH,
-            cooldownScans = 2,
-            groups = listOf(
-                RuleConditionGroup(
-                    conditions = listOf(
-                        RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GTE, numericValue = 70.0)
-                    )
+        val rule = ResearchRuleRecord(
+            rule = TelemetryRule(
+                id = "r-eval",
+                name = "High Struct",
+                enabled = false, // Disabled draft should still replay without mutating
+                cooldownScans = 2,
+                conditions = ConditionGroup(
+                    all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 70.0))
                 )
-            )
+            ),
+            metadata = ResearchRuleMetadata(direction = RuleDirection.BULLISH)
         )
         val rows = listOf(
             snap("b1", "BTCUSDT", "5m", 1_000_000L, 75.0), // match #1 (idx 0)

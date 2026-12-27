@@ -1,9 +1,12 @@
 package com.siam.dmiatrl2.core.harvester
 
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
-import com.siam.dmiatrl2.core.rules.ResearchRule
+import com.siam.dmiatrl2.core.rules.RecordEventAction
 import com.siam.dmiatrl2.core.rules.ResearchRuleEvaluator
+import com.siam.dmiatrl2.core.rules.ResearchRuleRecord
 import com.siam.dmiatrl2.core.rules.RuleDirection
+import com.siam.dmiatrl2.core.rules.SnapshotLookbackBuffer
+import com.siam.dmiatrl2.core.rules.TagEventAction
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
@@ -53,6 +56,7 @@ class LocalRuleEventRecorder(
     )
 
     private val preBuffers = HashMap<MarketKey, ArrayDeque<TrajectoryPoint>>()
+    private val lookbackBuffer = SnapshotLookbackBuffer()
     private val lastEvaluatedBarClose = HashMap<MarketKey, Long>()
     private val cooldownRemaining = HashMap<RuleKey, Int>()
     private val knownEventIds = HashSet<String>()
@@ -187,7 +191,7 @@ class LocalRuleEventRecorder(
     @Synchronized
     fun onSnapshot(
         snapshot: TelemetrySnapshot,
-        enabledRules: List<ResearchRule>,
+        enabledRules: List<ResearchRuleRecord>,
         nowMs: Long = snapshot.capturedAtMs
     ): RecorderStepResult {
         val sym = snapshot.symbol.trim().uppercase(Locale.US)
@@ -315,6 +319,7 @@ class LocalRuleEventRecorder(
         val effectiveCfg = config
         if (isNewClosedBar) {
             lastEvaluatedBarClose[marketKey] = snapshot.barCloseTimeMs
+            val historyWindow = lookbackBuffer.recordAndWindow(snapshot)
             val cdIter = cooldownRemaining.entries.iterator()
             while (cdIter.hasNext()) {
                 val entry = cdIter.next()
@@ -324,25 +329,27 @@ class LocalRuleEventRecorder(
                 }
             }
 
-            for (rule in enabledRules) {
+            for (record in enabledRules) {
+                val rule = record.rule
                 if (!rule.enabled) continue
-                if (rule.timeframeScope != null && !rule.timeframeScope.apiValue.equals(tfNorm, ignoreCase = true)) {
+                val tfScope = record.timeframeScope
+                if (tfScope != null && !tfScope.apiValue.equals(tfNorm, ignoreCase = true)) {
                     continue
                 }
-                val symScope = rule.symbolScope?.trim()
+                val symScope = record.symbolScope?.trim()
                 if (!symScope.isNullOrEmpty() && !symScope.equals(sym, ignoreCase = true)) {
                     continue
                 }
-                val eval = ResearchRuleEvaluator.evaluate(rule, snapshot)
+                val eval = ResearchRuleEvaluator.evaluate(record, historyWindow)
                 if (!eval.matched) continue
 
-                val eventId = "local-${rule.id}-${sym}-${tfNorm}-$obsTs"
+                val eventId = "local-${record.id}-${sym}-${tfNorm}-$obsTs"
                 if (eventId in knownEventIds) {
                     conflictsSkipped++
                     continue
                 }
 
-                val ruleKey = RuleKey(sym, tfNorm, rule.id)
+                val ruleKey = RuleKey(sym, tfNorm, record.id)
                 val remaining = cooldownRemaining[ruleKey] ?: 0
                 if (remaining > 0) {
                     suppressed++
@@ -352,7 +359,17 @@ class LocalRuleEventRecorder(
                     continue
                 }
 
-                val preSlice = priorBuffer.toList().takeLast(effectiveCfg.preTriggerPoints.coerceAtLeast(0))
+                // Honor RecordEventAction / TagEventAction parameters bounded by BoundedRecordingConfig
+                val recordAction = rule.actions.filterIsInstance<RecordEventAction>().firstOrNull()
+                val tagAction = rule.actions.filterIsInstance<TagEventAction>().firstOrNull()
+                val maxPre = effectiveCfg.maxRamBufferPoints.coerceAtLeast(0)
+                val targetPre = (recordAction?.preTriggerScans ?: effectiveCfg.preTriggerPoints)
+                    .coerceIn(0, maxPre)
+                val targetPost = (recordAction?.postTriggerScans ?: tagAction?.postTriggerScans ?: effectiveCfg.postTriggerPoints)
+                    .coerceIn(0, 30)
+                val horizonMins = tagAction?.trackOutcomeMinutes?.takeIf { it > 0 } ?: 60
+
+                val preSlice = priorBuffer.toList().takeLast(targetPre)
                 val prePoints = preSlice.mapIndexed { idx, oldPt ->
                     oldPt.copy(
                         stepOffset = -(preSlice.size - idx),
@@ -366,16 +383,17 @@ class LocalRuleEventRecorder(
                     tsMs = obsTs,
                     price = price
                 )
-                val targetPost = effectiveCfg.postTriggerPoints.coerceAtLeast(0)
                 val initialStatus = if (targetPost == 0) RecordingStatus.COMPLETE else RecordingStatus.COLLECTING
-                val horizonMins = rule.trackOutcomeMinutes.coerceAtLeast(1)
                 val allPoints = prePoints + triggerPt
+                val matchPct = if (eval.evaluatedConditions > 0) {
+                    (eval.matchedConditions * 100.0) / eval.evaluatedConditions
+                } else null
                 val event = RecordedObservationEvent(
                     eventId = eventId,
-                    ruleId = rule.id,
-                    ruleRevision = rule.revision,
-                    ruleName = rule.name,
-                    direction = rule.direction,
+                    ruleId = record.id,
+                    ruleRevision = record.revision,
+                    ruleName = record.name,
+                    direction = record.direction,
                     symbol = sym,
                     timeframe = tfEnum,
                     triggerTimestampMs = obsTs,
@@ -383,14 +401,14 @@ class LocalRuleEventRecorder(
                     provenance = ObservationProvenance.DMIATRL2_LOCAL_ENGINE,
                     availability = if (snapshot.missingFields.isEmpty()) TelemetryAvailability.AVAILABLE else TelemetryAvailability.PARTIAL,
                     recordingStatus = initialStatus,
-                    targetPrePoints = effectiveCfg.preTriggerPoints.coerceAtLeast(0),
+                    targetPrePoints = targetPre,
                     targetPostPoints = targetPost,
                     samplingIntervalMs = effectiveCfg.samplingIntervalMs,
                     outcomeHorizonMinutes = horizonMins,
                     points = allPoints,
                     missingFields = snapshot.missingFields,
-                    matchMode = eval.matchMode,
-                    matchPct = eval.matchPct,
+                    matchMode = "EXACT",
+                    matchPct = matchPct,
                     matchedConditions = eval.passedConditions,
                     failedConditions = eval.failedConditions,
                     missingConditionFields = eval.missingFields
@@ -408,10 +426,10 @@ class LocalRuleEventRecorder(
                     val outcome = TrackedOutcome(
                         outcomeId = outcomeId,
                         eventId = eventId,
-                        ruleId = rule.id,
-                        ruleRevision = rule.revision,
-                        ruleName = rule.name,
-                        direction = rule.direction,
+                        ruleId = record.id,
+                        ruleRevision = record.revision,
+                        ruleName = record.name,
+                        direction = record.direction,
                         symbol = sym,
                         timeframe = tfEnum,
                         status = OutcomeStatus.PENDING,
@@ -420,7 +438,7 @@ class LocalRuleEventRecorder(
                         entryPrice = price,
                         currentPrice = price,
                         rawReturnPct = 0.0,
-                        directionalReturnPct = if (rule.direction == RuleDirection.NEUTRAL) null else 0.0,
+                        directionalReturnPct = if (record.direction == RuleDirection.NEUTRAL) null else 0.0,
                         mfePct = 0.0,
                         maePct = 0.0,
                         mfeAtMs = obsTs,

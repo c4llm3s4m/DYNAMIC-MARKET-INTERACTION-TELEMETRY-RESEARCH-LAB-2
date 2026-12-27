@@ -104,7 +104,7 @@ fun TrajectoryTableDialog(
                     if (event.matchMode != null || event.matchedConditions.isNotEmpty() || event.failedConditions.isNotEmpty()) {
                         val pctStr = event.matchPct?.let { String.format(Locale.US, " %.1f%%", it) }.orEmpty()
                         Text(
-                            "Match: ${event.matchMode?.label ?: "EXACT"}$pctStr · pass ${event.matchedConditions.size} · fail ${event.failedConditions.size} · miss ${event.missingConditionFields.size}",
+                            "Match: ${event.matchMode ?: "EXACT"}$pctStr · pass ${event.matchedConditions.size} · fail ${event.failedConditions.size} · miss ${event.missingConditionFields.size}",
                             color = AccentCyan, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace
                         )
                     }

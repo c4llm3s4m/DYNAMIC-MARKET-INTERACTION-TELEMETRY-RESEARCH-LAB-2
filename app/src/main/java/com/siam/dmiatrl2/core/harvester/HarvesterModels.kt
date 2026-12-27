@@ -2,7 +2,6 @@ package com.siam.dmiatrl2.core.harvester
 
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.rules.RuleDirection
-import com.siam.dmiatrl2.core.rules.RuleMatchMode
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import kotlinx.serialization.Serializable
@@ -91,7 +90,8 @@ data class RecordedObservationEvent(
     val outcomeHorizonMinutes: Int = 0,
     val points: List<TrajectoryPoint> = emptyList(),
     val missingFields: List<String> = emptyList(),
-    val matchMode: RuleMatchMode? = null,
+    /** Stored as String so historical event rows (`"EXACT"` / `"SIMILARITY"`) deserialize safely. */
+    val matchMode: String? = null,
     val matchPct: Double? = null,
     val matchedConditions: List<String> = emptyList(),
     val failedConditions: List<String> = emptyList(),

@@ -1,6 +1,5 @@
 package com.siam.dmiatrl2.core.rules
 
-import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.harvester.BoundedRecordingConfig
 import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
@@ -12,10 +11,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/**
+ * Retained regression checks after Batch B removed `SIMILARITY` mode and replaced
+ * auto-checked Method 3 dumps with the lean opt-in Card-grouped capture picker.
+ */
 class Option2SimilarityAndDefaultsTest {
 
     @Test
-    fun method3DefaultsUncheckScaleAndRedundantFieldsAndUseUnitAwareBands() {
+    fun leanPickerDefaultsZeroCheckedAndExcludesExtrasFromRuleCatalog() {
         val doge = snap(
             symbol = "DOGEUSDT",
             tf = "15m",
@@ -34,113 +37,58 @@ class Option2SimilarityAndDefaultsTest {
             bools = mapOf("IS_CLEAN_BULL" to false, "IS_DEAD_MARKET" to true)
         )
 
-        val draft = TelemetryToRuleBuilder.buildDraftFromSnapshot(doge, direction = RuleDirection.NEUTRAL)
-        assertFalse(draft.enabled)
-        assertEquals(null, draft.symbolScope)
-        assertEquals("DOGEUSDT", draft.provenance?.symbol)
-        assertEquals(RuleMatchMode.EXACT, draft.matchMode)
-        assertEquals(80, draft.minMatchPct)
+        val session = LeanTelemetryDraftBuilder.sessionFromSnapshot(doge)
+        val availIds = session.candidates.filter { it.available }.map { it.spec.id }.toSet()
+        assertFalse("BUY_SHARE_PCT excluded from Rule DSL", "BUY_SHARE_PCT" in availIds)
+        assertFalse("SELL_SHARE_PCT excluded from Rule DSL", "SELL_SHARE_PCT" in availIds)
 
-        val byId = draft.groups.flatMap { it.conditions }.associateBy { it.fieldId }
-        // Present for opt-in, NOT enabled by default
-        for (id in listOf("LIVE_PRICE", "QUOTE_VOL_24H", "BUY_SHARE_PCT", "SELL_SHARE_PCT")) {
-            assertTrue("$id should remain present in draft", id in byId)
-            assertFalse("$id should default disabled", byId.getValue(id).enabled)
-        }
-        // Core signal fields default enabled with BETWEEN unit-aware bands
-        val oiCond = byId.getValue("OI_DELTA_PCT")
-        assertTrue(oiCond.enabled)
-        assertEquals(ConditionOp.BETWEEN, oiCond.op)
-        assertEquals(-0.587, oiCond.minValue!!, 1e-6)
-        assertEquals(-0.087, oiCond.maxValue!!, 1e-6)
+        // Default 0 checked
+        val emptyRecord = LeanTelemetryDraftBuilder.buildRuleRecord(session, emptySet())
+        assertFalse(emptyRecord.enabled)
+        assertEquals(null, emptyRecord.symbolScope)
+        assertEquals("DOGEUSDT", emptyRecord.metadata.provenance?.symbol)
+        assertEquals(0, emptyRecord.rule.conditions.all.size)
 
-        val structCond = byId.getValue("STRUCT")
-        assertEquals(ConditionOp.BETWEEN, structCond.op)
-        assertEquals(40.0, structCond.minValue!!, 1e-6)
-        assertEquals(50.0, structCond.maxValue!!, 1e-6)
+        // Core V5 preset produces lean cross-symbol rule (excludes LIVE_PRICE / QUOTE_VOL_24H)
+        val oiFlowIds = LeanTelemetryDraftBuilder.presetFieldIds(LeanRulePreset.OI_FLOW, session)
+        val draft = LeanTelemetryDraftBuilder.buildRuleRecord(session, oiFlowIds)
+        assertFalse("LIVE_PRICE" in oiFlowIds)
+        assertFalse("QUOTE_VOL_24H" in oiFlowIds)
 
-        // Quiet default helper distinguishes false / NONE / NEUTRAL
-        assertTrue(TelemetryFieldCatalog.isQuietDefaultCondition(byId.getValue("IS_CLEAN_BULL")))
-        assertFalse(TelemetryFieldCatalog.isQuietDefaultCondition(byId.getValue("IS_DEAD_MARKET")))
-        assertFalse(TelemetryFieldCatalog.isQuietDefaultCondition(byId.getValue("FLOW_REGIME")))
-
-        // Cross-symbol: a $50k BTCUSDT snapshot with matching telemetry matches despite LIVE_PRICE
         val btc = doge.copy(
             observationId = "btc-match",
             symbol = "BTCUSDT",
             numericValues = doge.numericValues + mapOf("LIVE_PRICE" to 50_000.0, "QUOTE_VOL_24H" to 11_000_000_000.0)
         )
-        val res = ResearchRuleEvaluator.evaluate(draft.copy(enabled = true), btc)
-        assertTrue("BTCUSDT should match when LIVE_PRICE & QUOTE_VOL_24H are disabled", res.matched)
+        val res = ResearchRuleEvaluator.evaluate(draft.copy(rule = draft.rule.copy(enabled = true)), btc)
+        assertTrue("BTCUSDT should match cross-symbol lean rule regardless of LIVE_PRICE", res.matched)
     }
 
     @Test
-    fun similarityModeKeepsMissingInDenominatorAndRecordsAuditLists() {
-        val rule = ResearchRule(
-            id = "sim-1",
-            name = "Sim 75%",
-            enabled = true,
-            direction = RuleDirection.BULLISH,
-            matchMode = RuleMatchMode.SIMILARITY,
-            minMatchPct = 75,
-            groups = listOf(
-                RuleConditionGroup(
-                    id = "grp-1",
-                    logic = RuleLogicOp.AND,
-                    conditions = listOf(
-                        RuleCondition("c1", "STRUCT", FieldValueType.NUMBER, ConditionOp.GTE, numericValue = 60.0),
-                        RuleCondition("c2", "TACT", FieldValueType.NUMBER, ConditionOp.GTE, numericValue = 50.0),
-                        RuleCondition("c3", "INV", FieldValueType.NUMBER, ConditionOp.GTE, numericValue = 40.0),
-                        RuleCondition("c4", "SMPE_RATIO", FieldValueType.NUMBER, ConditionOp.GTE, numericValue = 1.2)
+    fun exactEvaluatorRecordsAuditListsAndAdaptivePriceFormats() {
+        val rule = ResearchRuleRecord(
+            rule = TelemetryRule(
+                id = "ex-1",
+                name = "Exact Audit",
+                enabled = true,
+                conditions = ConditionGroup(
+                    all = listOf(
+                        NumericCondition(NumericField.STRUCT, NumericOp.GTE, 60.0),
+                        NumericCondition(NumericField.TACT, NumericOp.GTE, 50.0)
                     )
                 )
-            )
+            ),
+            metadata = ResearchRuleMetadata(direction = RuleDirection.BULLISH)
         )
 
-        // 3 pass, 1 missing => 3/4 = 75.0% (missing stays in denominator!) => MATCH
-        val s75 = snap("ETHUSDT", "15m", 2_000_000L, mapOf("STRUCT" to 70.0, "TACT" to 55.0, "INV" to 45.0))
-        val r75 = ResearchRuleEvaluator.evaluate(rule, s75)
-        assertTrue(r75.matched)
-        assertEquals(75.0, r75.matchPct, 1e-6)
-        assertEquals(3, r75.passedConditions.size)
-        assertEquals(0, r75.failedConditions.size)
-        assertEquals(listOf("SMPE_RATIO"), r75.missingFields)
-
-        // 1 pass, 1 fail, 2 missing => 1/4 = 25.0% => NO MATCH
-        val s25 = snap("SOLUSDT", "15m", 2_000_000L, mapOf("STRUCT" to 70.0, "TACT" to 30.0))
-        val r25 = ResearchRuleEvaluator.evaluate(rule, s25)
-        assertFalse(r25.matched)
-        assertEquals(25.0, r25.matchPct, 1e-6)
-        assertEquals(1, r25.passedConditions.size)
-        assertEquals(1, r25.failedConditions.size)
-        assertEquals(listOf("INV", "SMPE_RATIO"), r25.missingFields)
-
-        // LocalRuleEventRecorder persists audit fields on triggered events
+        val hit = snap("ETHUSDT", "15m", 2_000_000L, mapOf("STRUCT" to 70.0, "TACT" to 55.0, "LIVE_PRICE" to 1500.0))
         val recorder = LocalRuleEventRecorder(BoundedRecordingConfig(preTriggerPoints = 0, postTriggerPoints = 1))
-        val step = recorder.onSnapshot(
-            s75.copy(numericValues = s75.numericValues + ("LIVE_PRICE" to 1500.0)),
-            enabledRules = listOf(rule)
-        )
+        val step = recorder.onSnapshot(hit, enabledRules = listOf(rule))
         assertEquals(1, step.newlyTriggeredCount)
         val ev = step.updatedEvents.single()
-        assertEquals(RuleMatchMode.SIMILARITY, ev.matchMode)
-        assertEquals(75.0, ev.matchPct!!, 1e-6)
-        assertEquals(3, ev.matchedConditions.size)
-        assertEquals(listOf("SMPE_RATIO"), ev.missingConditionFields)
-
-        // Validator rejects invalid minMatchPct
-        assertFalse(RuleValidator.validate(rule.copy(minMatchPct = 0)).isValid)
-        assertFalse(RuleValidator.validate(rule.copy(minMatchPct = 101)).isValid)
-    }
-
-    @Test
-    fun legacyRuleJsonDecodesWithExactDefaultAndAdaptivePriceFormats() {
-        val legacyJson = """
-            {"schemaVersion":1,"id":"leg-1","name":"Legacy","revision":1,"enabled":false,"direction":"NEUTRAL","groups":[]}
-        """.trimIndent()
-        val decoded = RuleJsonCodec.decode(legacyJson).getOrThrow()
-        assertEquals(RuleMatchMode.EXACT, decoded.matchMode)
-        assertEquals(80, decoded.minMatchPct)
+        assertEquals("EXACT", ev.matchMode)
+        assertEquals(100.0, ev.matchPct!!, 1e-6)
+        assertEquals(2, ev.matchedConditions.size)
 
         // Adaptive price formatting preserves sub-dollar precision
         assertEquals("0.008123", formatAdaptivePrice(0.008123))

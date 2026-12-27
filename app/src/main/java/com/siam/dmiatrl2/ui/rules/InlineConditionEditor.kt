@@ -8,31 +8,24 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,12 +41,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.siam.dmiatrl2.core.rules.ConditionOp
-import com.siam.dmiatrl2.core.rules.FieldValueType
+import com.siam.dmiatrl2.core.rules.AlertAction
+import com.siam.dmiatrl2.core.rules.BooleanCondition
+import com.siam.dmiatrl2.core.rules.BooleanOp
+import com.siam.dmiatrl2.core.rules.EnumCondition
+import com.siam.dmiatrl2.core.rules.EnumOp
+import com.siam.dmiatrl2.core.rules.NumericCondition
+import com.siam.dmiatrl2.core.rules.NumericOp
+import com.siam.dmiatrl2.core.rules.RecordEventAction
+import com.siam.dmiatrl2.core.rules.RuleAction
 import com.siam.dmiatrl2.core.rules.RuleCondition
 import com.siam.dmiatrl2.core.rules.RuleValidator
+import com.siam.dmiatrl2.core.rules.TagEventAction
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
 import com.siam.dmiatrl2.core.rules.displaySymbol
+import com.siam.dmiatrl2.core.rules.fieldId
 import com.siam.dmiatrl2.core.rules.formatPlainNumber
 
 private val CardBg = Color(0xFF0D1117)
@@ -67,64 +69,47 @@ private val Red = Color(0xFFEA3943)
 private val Amber = Color(0xFFF59E0B)
 
 /**
- * Shared inline condition editor used by both Method 2 (Visual Builder)
- * and Method 3 (Telemetry-Based Creation drafts).
+ * Scanner-parity inline condition editor shared inside the single Visual Builder.
  *
- * Guarantees:
- * - Never silently clamps typed out-of-slider-range numeric values.
- * - Preserves exact case-sensitive Scanner enum strings.
- * - Surfaces inline validation errors without discarding user input.
+ * - Numeric: `>`, `>=`, `<`, `<=`, `==`, `Δ>=`, `Δ<=` (+ `lookbackScans` for delta ops; NO `NEQ`/`BETWEEN`/`APPROX_EQ`).
+ * - Enum: `==`, `!=`, `BECAME`, `CHANGED_FROM_TO` (+ `fromValue` & `lookbackScans`; NO `IN`).
+ * - Boolean: `IS`, `BECAME` (+ `lookbackScans`; NO `EQ`/`NEQ`).
  */
 @Composable
 fun InlineConditionEditor(
     condition: RuleCondition,
     rawError: String?,
-    onToggleEnabled: () -> Unit,
     onUpdate: ((RuleCondition) -> RuleCondition) -> Unit,
     onRawError: (String?) -> Unit,
-    onRemove: () -> Unit,
-    compactWhenDisabled: Boolean = false
+    onRemove: () -> Unit
 ) {
     val spec = TelemetryFieldCatalog.find(condition.fieldId)
-    val allowedOps = remember(condition.fieldType) {
-        TelemetryFieldCatalog.allowedOperatorsFor(condition.fieldType)
-    }
+    val validatorError = remember(condition) { RuleValidator.validateCondition(condition) }
+    val displayError = rawError ?: validatorError
     var showOpMenu by remember { mutableStateOf(false) }
 
-    val validatorError = remember(condition) {
-        if (condition.enabled) RuleValidator.validateCondition(condition) else null
+    val opLabel = when (condition) {
+        is NumericCondition -> condition.op.displaySymbol()
+        is EnumCondition -> condition.op.displaySymbol()
+        is BooleanCondition -> condition.op.displaySymbol()
     }
-    val displayError = if (condition.enabled) rawError ?: validatorError else null
 
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = CardBg,
-        border = BorderStroke(
-            1.dp,
-            when {
-                displayError != null -> Red
-                condition.enabled -> BorderCol
-                else -> BorderCol.copy(alpha = 0.4f)
-            }
-        ),
+        border = BorderStroke(1.dp, if (displayError != null) Red else BorderCol),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            // Top row: checkbox, field label, operator dropdown, delete
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Checkbox(
-                    checked = condition.enabled,
-                    onCheckedChange = { onToggleEnabled() },
-                    modifier = Modifier.size(28.dp)
-                )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = spec?.label ?: condition.fieldId,
-                        color = if (condition.enabled) PriText else SecText,
+                        color = PriText,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1
@@ -137,7 +122,7 @@ fun InlineConditionEditor(
                     )
                 }
 
-                // Operator selector
+                // Operator dropdown
                 Box {
                     Surface(
                         shape = RoundedCornerShape(5.dp),
@@ -149,26 +134,47 @@ fun InlineConditionEditor(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = condition.op.displaySymbol(),
-                                color = Cyan,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
-                            )
+                            Text(opLabel, color = Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
                             Icon(Icons.Default.ArrowDropDown, contentDescription = "Operator", tint = Cyan, modifier = Modifier.size(14.dp))
                         }
                     }
                     DropdownMenu(expanded = showOpMenu, onDismissRequest = { showOpMenu = false }) {
-                        allowedOps.forEach { op ->
-                            DropdownMenuItem(
-                                text = { Text(op.displaySymbol(), fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
-                                onClick = {
-                                    showOpMenu = false
-                                    onRawError(null)
-                                    onUpdate { c -> adaptConditionForOperator(c, op, spec?.minHint ?: 0.0, spec?.maxHint ?: 100.0, spec?.enumOptions.orEmpty()) }
-                                }
-                            )
+                        when (condition) {
+                            is NumericCondition -> NumericOp.entries.forEach { op ->
+                                DropdownMenuItem(
+                                    text = { Text("${op.displaySymbol()}  (${op.name})", fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
+                                    onClick = {
+                                        showOpMenu = false
+                                        onRawError(null)
+                                        val nextLb = if ((op == NumericOp.DELTA_GTE || op == NumericOp.DELTA_LTE) && condition.lookbackScans <= 0) 1 else condition.lookbackScans
+                                        onUpdate { c -> if (c is NumericCondition) c.copy(op = op, lookbackScans = nextLb) else c }
+                                    }
+                                )
+                            }
+                            is EnumCondition -> EnumOp.entries.forEach { op ->
+                                DropdownMenuItem(
+                                    text = { Text("${op.displaySymbol()}  (${op.name})", fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
+                                    onClick = {
+                                        showOpMenu = false
+                                        onRawError(null)
+                                        val opts = spec?.enumOptions.orEmpty()
+                                        val nextFrom = if (op == EnumOp.CHANGED_FROM_TO) condition.fromValue ?: opts.firstOrNull() else null
+                                        val nextLb = if ((op == EnumOp.BECAME || op == EnumOp.CHANGED_FROM_TO) && condition.lookbackScans <= 0) 1 else condition.lookbackScans
+                                        onUpdate { c -> if (c is EnumCondition) c.copy(op = op, fromValue = nextFrom, lookbackScans = nextLb) else c }
+                                    }
+                                )
+                            }
+                            is BooleanCondition -> BooleanOp.entries.forEach { op ->
+                                DropdownMenuItem(
+                                    text = { Text("${op.displaySymbol()}  (${op.name})", fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
+                                    onClick = {
+                                        showOpMenu = false
+                                        onRawError(null)
+                                        val nextLb = if (op == BooleanOp.BECAME && condition.lookbackScans <= 0) 1 else condition.lookbackScans
+                                        onUpdate { c -> if (c is BooleanCondition) c.copy(op = op, lookbackScans = nextLb) else c }
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -178,304 +184,328 @@ fun InlineConditionEditor(
                 }
             }
 
-            if (!compactWhenDisabled || condition.enabled) {
-                when (condition.fieldType) {
-                    FieldValueType.NUMBER -> NumericConditionControls(
-                        condition = condition,
-                        minHint = spec?.minHint ?: 0.0,
-                        maxHint = spec?.maxHint ?: 100.0,
-                        onUpdate = onUpdate,
-                        onRawError = onRawError
-                    )
-                    FieldValueType.ENUM -> EnumConditionControls(
-                        condition = condition,
-                        options = spec?.enumOptions.orEmpty(),
-                        onUpdate = onUpdate,
-                        onRawError = onRawError
-                    )
-                    FieldValueType.BOOLEAN -> BooleanConditionControls(
-                        condition = condition,
-                        onUpdate = onUpdate
-                    )
-                }
+            when (condition) {
+                is NumericCondition -> NumericValueEditor(condition, spec?.minHint ?: 0.0, spec?.maxHint ?: 100.0, onUpdate, onRawError)
+                is EnumCondition -> EnumValueEditor(condition, spec?.enumOptions.orEmpty(), onUpdate)
+                is BooleanCondition -> BooleanValueEditor(condition, onUpdate)
             }
 
-            if (displayError != null) {
-                Text(displayError, color = Red, fontSize = 9.5.sp, fontWeight = FontWeight.Medium)
+            displayError?.let { err ->
+                Text(err, color = Red, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace)
             }
         }
     }
 }
 
-private fun adaptConditionForOperator(
-    c: RuleCondition,
-    newOp: ConditionOp,
-    minHint: Double,
-    maxHint: Double,
-    enumOptions: List<String>
-): RuleCondition = when (c.fieldType) {
-    FieldValueType.NUMBER -> if (newOp == ConditionOp.BETWEEN) {
-        val anchor = c.numericValue?.takeIf { it.isFinite() } ?: ((minHint + maxHint) / 2.0)
-        val lo = c.minValue?.takeIf { it.isFinite() } ?: minOf(anchor, maxHint)
-        val hi = c.maxValue?.takeIf { it.isFinite() } ?: maxOf(lo, anchor)
-        c.copy(op = newOp, minValue = lo, maxValue = hi)
-    } else {
-        val v = c.numericValue?.takeIf { it.isFinite() } ?: c.minValue ?: ((minHint + maxHint) / 2.0)
-        c.copy(op = newOp, numericValue = v)
-    }
-    FieldValueType.ENUM -> if (newOp == ConditionOp.IN) {
-        val initial = c.enumValues.ifEmpty { listOfNotNull(c.enumValue?.takeIf { it.isNotBlank() } ?: enumOptions.firstOrNull()) }
-        c.copy(op = newOp, enumValues = initial)
-    } else {
-        val single = c.enumValue?.takeIf { it.isNotBlank() } ?: c.enumValues.firstOrNull() ?: enumOptions.firstOrNull()
-        c.copy(op = newOp, enumValue = single)
-    }
-    FieldValueType.BOOLEAN -> c.copy(op = newOp, booleanValue = c.booleanValue ?: true)
-}
-
 @Composable
-private fun NumericConditionControls(
-    condition: RuleCondition,
+private fun NumericValueEditor(
+    c: NumericCondition,
     minHint: Double,
     maxHint: Double,
     onUpdate: ((RuleCondition) -> RuleCondition) -> Unit,
     onRawError: (String?) -> Unit
 ) {
-    val safeMin = minHint.toFloat()
-    val safeMax = maxOf(maxHint, minHint + 1.0).toFloat()
+    var text by remember(c.field) { mutableStateOf(formatPlainNumber(c.value)) }
+    var lbText by remember(c.field, c.op) { mutableStateOf(c.lookbackScans.toString()) }
+    LaunchedEffect(c.value) {
+        val parsed = text.trim().toDoubleOrNull()
+        if (parsed == null || kotlin.math.abs(parsed - c.value) > 1e-12) {
+            text = formatPlainNumber(c.value)
+        }
+    }
+    val lo = minHint.toFloat()
+    val hi = if (maxHint > minHint) maxHint.toFloat() else (minHint + 100.0).toFloat()
+    val isDelta = c.op == NumericOp.DELTA_GTE || c.op == NumericOp.DELTA_LTE
 
-    if (condition.op == ConditionOp.BETWEEN) {
-        var minText by remember(condition.id) { mutableStateOf(condition.minValue?.let(::formatPlainNumber).orEmpty()) }
-        var maxText by remember(condition.id) { mutableStateOf(condition.maxValue?.let(::formatPlainNumber).orEmpty()) }
-        LaunchedEffect(condition.minValue) {
-            val cur = minText.toDoubleOrNull()
-            if (condition.minValue != null && (cur == null || kotlin.math.abs(cur - condition.minValue) > 1e-12)) {
-                minText = formatPlainNumber(condition.minValue)
-            }
-        }
-        LaunchedEffect(condition.maxValue) {
-            val cur = maxText.toDoubleOrNull()
-            if (condition.maxValue != null && (cur == null || kotlin.math.abs(cur - condition.maxValue) > 1e-12)) {
-                maxText = formatPlainNumber(condition.maxValue)
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            OutlinedTextField(
-                value = minText,
-                onValueChange = { raw ->
-                    minText = raw
-                    val parsed = raw.trim().toDoubleOrNull()
-                    if (parsed != null && parsed.isFinite()) {
-                        val maxParsed = maxText.trim().toDoubleOrNull()
-                        if (maxParsed != null && maxParsed.isFinite()) {
-                            onRawError(if (parsed > maxParsed) "Min must be <= Max" else null)
-                        } else {
-                            onRawError("Enter a valid finite Max number")
-                        }
-                        onUpdate { it.copy(minValue = parsed) }
-                    } else {
-                        onRawError("Enter a valid finite Min number")
-                    }
-                },
-                label = { Text("Min", fontSize = 9.sp) },
-                singleLine = true,
-                textStyle = TextStyle(color = PriText, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier.weight(1f)
-            )
-            OutlinedTextField(
-                value = maxText,
-                onValueChange = { raw ->
-                    maxText = raw
-                    val parsed = raw.trim().toDoubleOrNull()
-                    if (parsed != null && parsed.isFinite()) {
-                        val minParsed = minText.trim().toDoubleOrNull()
-                        if (minParsed != null && minParsed.isFinite()) {
-                            onRawError(if (minParsed > parsed) "Min must be <= Max" else null)
-                        } else {
-                            onRawError("Enter a valid finite Min number")
-                        }
-                        onUpdate { it.copy(maxValue = parsed) }
-                    } else {
-                        onRawError("Enter a valid finite Max number")
-                    }
-                },
-                label = { Text("Max", fontSize = 9.sp) },
-                singleLine = true,
-                textStyle = TextStyle(color = PriText, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier.weight(1f)
-            )
-        }
-    } else {
-        var text by remember(condition.id) { mutableStateOf(condition.numericValue?.let(::formatPlainNumber).orEmpty()) }
-        LaunchedEffect(condition.numericValue) {
-            val cur = text.trim().toDoubleOrNull()
-            if (condition.numericValue != null && (cur == null || kotlin.math.abs(cur - condition.numericValue) > 1e-12)) {
-                text = formatPlainNumber(condition.numericValue)
-            }
-        }
-        val numVal = condition.numericValue ?: ((minHint + maxHint) / 2.0)
-        val outOfSliderRange = numVal < minHint || numVal > maxHint
-        val sliderPos = numVal.toFloat().coerceIn(safeMin, safeMax)
-
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!isDelta && hi > lo) {
             Slider(
-                value = sliderPos,
-                onValueChange = { v ->
-                    val rounded = roundForRange(v.toDouble(), maxHint - minHint)
+                value = c.value.toFloat().coerceIn(lo, hi),
+                onValueChange = { nv ->
+                    val rounded = kotlin.math.round(nv * 100.0) / 100.0
                     text = formatPlainNumber(rounded)
                     onRawError(null)
-                    onUpdate { it.copy(numericValue = rounded) }
+                    onUpdate { cur -> if (cur is NumericCondition) cur.copy(value = rounded) else cur }
                 },
-                valueRange = safeMin..safeMax,
-                colors = SliderDefaults.colors(
-                    thumbColor = if (outOfSliderRange) Amber else Cyan,
-                    activeTrackColor = if (outOfSliderRange) Amber else Cyan
-                ),
+                valueRange = lo..hi,
+                colors = SliderDefaults.colors(thumbColor = Cyan, activeTrackColor = Cyan),
                 modifier = Modifier.weight(1f)
             )
+        }
+        OutlinedTextField(
+            value = text,
+            onValueChange = { raw ->
+                text = raw
+                val parsed = raw.trim().toDoubleOrNull()
+                if (parsed == null || !parsed.isFinite()) {
+                    onRawError("Enter a valid finite number for ${c.field.name}.")
+                } else {
+                    onRawError(null)
+                    onUpdate { cur -> if (cur is NumericCondition) cur.copy(value = parsed) else cur }
+                }
+            },
+            label = { Text(if (isDelta) "Delta" else "Value", fontSize = 9.sp) },
+            singleLine = true,
+            textStyle = TextStyle(color = PriText, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            modifier = Modifier.width(if (isDelta) 130.dp else 110.dp)
+        )
+        if (isDelta || c.lookbackScans > 0) {
             OutlinedTextField(
-                value = text,
+                value = lbText,
                 onValueChange = { raw ->
-                    text = raw
-                    val parsed = raw.trim().toDoubleOrNull()
-                    if (parsed != null && parsed.isFinite()) {
-                        onRawError(null)
-                        onUpdate { it.copy(numericValue = parsed) } // Never silently clamped!
+                    lbText = raw
+                    val lb = raw.trim().toIntOrNull()
+                    if (lb == null || (isDelta && lb <= 0) || lb < 0) {
+                        onRawError("lookbackScans must be ${if (isDelta) "> 0" else ">= 0"}.")
                     } else {
-                        onRawError("Enter a valid finite number")
+                        onRawError(null)
+                        onUpdate { cur -> if (cur is NumericCondition) cur.copy(lookbackScans = lb) else cur }
                     }
                 },
+                label = { Text("Lookback", fontSize = 9.sp) },
                 singleLine = true,
-                textStyle = TextStyle(color = PriText, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier.width(108.dp)
-            )
-        }
-        if (outOfSliderRange) {
-            Text(
-                "Custom value preserved (outside slider hint ${formatPlainNumber(minHint)}..${formatPlainNumber(maxHint)})",
-                color = Amber, fontSize = 9.sp
+                textStyle = TextStyle(color = Amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.width(84.dp)
             )
         }
     }
-}
-
-private fun roundForRange(value: Double, span: Double): Double {
-    val factor = when {
-        span <= 2.0 -> 1000.0
-        span <= 20.0 -> 100.0
-        span <= 200.0 -> 10.0
-        else -> 1.0
-    }
-    return kotlin.math.round(value * factor) / factor
 }
 
 @Composable
-private fun EnumConditionControls(
-    condition: RuleCondition,
+private fun EnumValueEditor(
+    c: EnumCondition,
     options: List<String>,
-    onUpdate: ((RuleCondition) -> RuleCondition) -> Unit,
-    onRawError: (String?) -> Unit
+    onUpdate: ((RuleCondition) -> RuleCondition) -> Unit
 ) {
-    var showMenu by remember { mutableStateOf(false) }
-    var showMultiDialog by remember { mutableStateOf(false) }
+    var showValMenu by remember { mutableStateOf(false) }
+    var showFromMenu by remember { mutableStateOf(false) }
+    var lbText by remember(c.field, c.op) { mutableStateOf(c.lookbackScans.toString()) }
+    val needsLookback = c.op == EnumOp.BECAME || c.op == EnumOp.CHANGED_FROM_TO
 
-    if (condition.op == ConditionOp.IN) {
-        val selected = condition.enumValues
-        OutlinedButton(
-            onClick = { showMultiDialog = true },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            val summary = if (selected.isEmpty()) "Select enum values…" else selected.joinToString(", ")
-            Text(summary, color = if (selected.isEmpty()) Amber else Cyan, fontSize = 10.sp, maxLines = 1)
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (c.op == EnumOp.CHANGED_FROM_TO) {
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = PanelBg,
+                    border = BorderStroke(1.dp, BorderCol),
+                    modifier = Modifier.fillMaxWidth().clickable { showFromMenu = true }
+                ) {
+                    Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("FROM: ${c.fromValue ?: "(pick)"}", color = Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
+                        Icon(Icons.Default.ArrowDropDown, contentDescription = "From enum", tint = SecText, modifier = Modifier.size(16.dp))
+                    }
+                }
+                DropdownMenu(expanded = showFromMenu, onDismissRequest = { showFromMenu = false }) {
+                    options.forEach { opt ->
+                        DropdownMenuItem(
+                            text = { Text(opt, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace) },
+                            onClick = {
+                                showFromMenu = false
+                                onUpdate { cur -> if (cur is EnumCondition) cur.copy(fromValue = opt) else cur }
+                            }
+                        )
+                    }
+                }
+            }
         }
-        if (showMultiDialog) {
-            AlertDialog(
-                containerColor = PanelBg,
-                onDismissRequest = { showMultiDialog = false },
-                title = { Text("Select Values (IN)", color = PriText, fontSize = 14.sp, fontWeight = FontWeight.Bold) },
-                text = {
-                    LazyColumn(modifier = Modifier.heightIn(max = 280.dp)) {
-                        items(options) { opt ->
-                            val checked = opt in selected
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    val next = if (checked) selected - opt else selected + opt
-                                    onRawError(if (next.isEmpty()) "Select at least one enum value" else null)
-                                    onUpdate { it.copy(enumValues = next) }
-                                }.padding(vertical = 4.dp)
-                            ) {
-                                Checkbox(checked = checked, onCheckedChange = {
-                                    val next = if (checked) selected - opt else selected + opt
-                                    onRawError(if (next.isEmpty()) "Select at least one enum value" else null)
-                                    onUpdate { it.copy(enumValues = next) }
-                                })
-                                Text(opt, color = PriText, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Box(modifier = Modifier.weight(1f)) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = PanelBg,
+                    border = BorderStroke(1.dp, BorderCol),
+                    modifier = Modifier.fillMaxWidth().clickable { showValMenu = true }
+                ) {
+                    Row(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (c.op == EnumOp.CHANGED_FROM_TO) "TO: ${c.value}" else c.value,
+                            color = PriText, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f)
+                        )
+                        Icon(Icons.Default.ArrowDropDown, contentDescription = "Enum value", tint = SecText, modifier = Modifier.size(16.dp))
+                    }
+                }
+                DropdownMenu(expanded = showValMenu, onDismissRequest = { showValMenu = false }) {
+                    options.forEach { opt ->
+                        DropdownMenuItem(
+                            text = { Text(opt, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace) },
+                            onClick = {
+                                showValMenu = false
+                                onUpdate { cur -> if (cur is EnumCondition) cur.copy(value = opt) else cur }
+                            }
+                        )
+                    }
+                }
+            }
+            if (needsLookback) {
+                OutlinedTextField(
+                    value = lbText,
+                    onValueChange = { raw ->
+                        lbText = raw
+                        raw.trim().toIntOrNull()?.takeIf { it > 0 }?.let { lb ->
+                            onUpdate { cur -> if (cur is EnumCondition) cur.copy(lookbackScans = lb) else cur }
+                        }
+                    },
+                    label = { Text("LB", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.width(64.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BooleanValueEditor(
+    c: BooleanCondition,
+    onUpdate: ((RuleCondition) -> RuleCondition) -> Unit
+) {
+    var lbText by remember(c.field, c.op) { mutableStateOf(c.lookbackScans.toString()) }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(true, false).forEach { flag ->
+            val sel = c.value == flag
+            val col = if (flag) Green else Red
+            Surface(
+                shape = RoundedCornerShape(5.dp),
+                color = if (sel) col.copy(alpha = 0.2f) else PanelBg,
+                border = BorderStroke(1.dp, if (sel) col else BorderCol),
+                modifier = Modifier.clickable {
+                    onUpdate { cur -> if (cur is BooleanCondition) cur.copy(value = flag) else cur }
+                }
+            ) {
+                Text(
+                    if (flag) "TRUE" else "FALSE",
+                    color = if (sel) col else SecText,
+                    fontSize = 10.sp,
+                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
+        if (c.op == BooleanOp.BECAME) {
+            OutlinedTextField(
+                value = lbText,
+                onValueChange = { raw ->
+                    lbText = raw
+                    raw.trim().toIntOrNull()?.takeIf { it > 0 }?.let { lb ->
+                        onUpdate { cur -> if (cur is BooleanCondition) cur.copy(lookbackScans = lb) else cur }
+                    }
+                },
+                label = { Text("Lookback", fontSize = 9.sp) },
+                singleLine = true,
+                textStyle = TextStyle(color = Amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.width(84.dp)
+            )
+        }
+    }
+}
+
+/** Inline editor for Scanner-parity actions (`AlertAction`, `RecordEventAction`, `TagEventAction`; NO PaperBot). */
+@Composable
+fun RuleActionEditorRow(
+    action: RuleAction,
+    onUpdate: ((RuleAction) -> RuleAction) -> Unit,
+    onRemove: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(7.dp),
+        color = CardBg,
+        border = BorderStroke(1.dp, BorderCol),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val label = when (action) {
+                    is AlertAction -> "ALERT"
+                    is RecordEventAction -> "RECORD EVENT"
+                    is TagEventAction -> "TAG EVENT"
+                }
+                Text(label, color = Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, modifier = Modifier.weight(1f))
+                IconButton(onClick = onRemove, modifier = Modifier.size(24.dp)) {
+                    Icon(Icons.Default.Delete, contentDescription = "Remove action", tint = Red, modifier = Modifier.size(15.dp))
+                }
+            }
+            when (action) {
+                is AlertAction -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = action.title,
+                            onValueChange = { t -> onUpdate { if (it is AlertAction) it.copy(title = t) else it } },
+                            label = { Text("Title", fontSize = 9.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf("NORMAL", "HIGH").forEach { pr ->
+                                val sel = action.priority == pr
+                                Surface(
+                                    shape = RoundedCornerShape(5.dp),
+                                    color = if (sel) Amber.copy(alpha = 0.2f) else PanelBg,
+                                    border = BorderStroke(1.dp, if (sel) Amber else BorderCol),
+                                    modifier = Modifier.clickable { onUpdate { if (it is AlertAction) it.copy(priority = pr) else it } }
+                                ) {
+                                    Text(pr, color = if (sel) Amber else SecText, fontSize = 9.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp))
+                                }
                             }
                         }
                     }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showMultiDialog = false }) { Text("Done", color = Cyan) }
                 }
-            )
-        }
-    } else {
-        Box(modifier = Modifier.fillMaxWidth()) {
-            OutlinedButton(onClick = { showMenu = true }, modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = condition.enumValue?.takeIf { it.isNotBlank() } ?: "Select value…",
-                    color = if (condition.enumValue.isNullOrBlank()) Amber else PriText,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1
-                )
-            }
-            DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                val allOpts = if (!condition.enumValue.isNullOrBlank() && condition.enumValue !in options) {
-                    listOf(condition.enumValue) + options
-                } else options
-                allOpts.forEach { opt ->
-                    DropdownMenuItem(
-                        text = { Text(opt, fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
-                        onClick = {
-                            showMenu = false
-                            onRawError(null)
-                            onUpdate { it.copy(enumValue = opt) }
-                        }
-                    )
+                is RecordEventAction -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = action.tag,
+                            onValueChange = { t -> onUpdate { if (it is RecordEventAction) it.copy(tag = t) else it } },
+                            label = { Text("Tag", fontSize = 9.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = action.preTriggerScans?.toString().orEmpty(),
+                            onValueChange = { v -> onUpdate { if (it is RecordEventAction) it.copy(preTriggerScans = v.trim().toIntOrNull()) else it } },
+                            label = { Text("Pre", fontSize = 9.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(62.dp)
+                        )
+                        OutlinedTextField(
+                            value = action.postTriggerScans?.toString().orEmpty(),
+                            onValueChange = { v -> onUpdate { if (it is RecordEventAction) it.copy(postTriggerScans = v.trim().toIntOrNull()) else it } },
+                            label = { Text("Post", fontSize = 9.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(62.dp)
+                        )
+                    }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BooleanConditionControls(
-    condition: RuleCondition,
-    onUpdate: ((RuleCondition) -> RuleCondition) -> Unit
-) {
-    val cur = condition.booleanValue ?: true
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-        listOf(true to "TRUE", false to "FALSE").forEach { (value, label) ->
-            val sel = cur == value
-            val accent = if (value) Green else Red
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = if (sel) accent.copy(alpha = 0.22f) else PanelBg,
-                border = BorderStroke(1.dp, if (sel) accent else BorderCol),
-                modifier = Modifier.clickable { onUpdate { it.copy(booleanValue = value) } }
-            ) {
-                Text(
-                    text = label,
-                    color = if (sel) accent else SecText,
-                    fontSize = 10.sp,
-                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
-                )
+                is TagEventAction -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = action.tag,
+                            onValueChange = { t -> onUpdate { if (it is TagEventAction) it.copy(tag = t) else it } },
+                            label = { Text("Tag", fontSize = 9.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = action.trackOutcomeMinutes.toString(),
+                            onValueChange = { v ->
+                                v.trim().toIntOrNull()?.takeIf { it > 0 }?.let { mins ->
+                                    onUpdate { if (it is TagEventAction) it.copy(trackOutcomeMinutes = mins) else it }
+                                }
+                            },
+                            label = { Text("Min", fontSize = 9.sp) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.width(68.dp)
+                        )
+                    }
+                }
             }
         }
     }

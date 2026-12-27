@@ -5,7 +5,7 @@ import java.util.Locale
 
 enum class EvaluationSource(val label: String) {
     LIVE_SNAPSHOTS("Local Engine Snapshots"),
-    PERSISTED_HARVEST("Persisted ML Harvest")
+    PERSISTED_HARVEST("Persisted Snapshots")
 }
 
 data class RuleEvaluationMatch(
@@ -13,8 +13,6 @@ data class RuleEvaluationMatch(
     val evaluatedConditions: Int,
     val matchedConditions: Int,
     val missingFields: List<String>,
-    val matchMode: RuleMatchMode = RuleMatchMode.EXACT,
-    val matchPct: Double = 100.0,
     val passedConditions: List<String> = emptyList(),
     val failedConditions: List<String> = emptyList()
 )
@@ -36,57 +34,50 @@ data class RuleEvaluationRunReport(
     val symbolsScanned: Int = 0,
     val symbolsMatched: Int = 0,
     val symbolsSkippedMissing: Int = 0,
-    val symbolScopeLabel: String = "All Symbols",
-    val matchMode: RuleMatchMode = RuleMatchMode.EXACT,
-    val minMatchPct: Int = ResearchRule.DEFAULT_MIN_MATCH_PCT
+    val symbolScopeLabel: String = "All Symbols"
 )
 
 /**
- * Pure-Kotlin on-demand rule evaluation / replay runner wrapping [ResearchRuleEvaluator].
+ * Pure-Kotlin on-demand Scanner-parity rule replay runner wrapping [ResearchRuleEvaluator].
  *
  * Semantics:
- * - Evaluates the exact canonical [ResearchRule] regardless of authoring path (JSON / Visual / Method 3).
- * - Rules with empty/null `symbolScope` evaluate across the FULL active universe (no source-symbol restriction).
- * - Respects explicit `matchMode` (`EXACT` vs opt-in `SIMILARITY >= minMatchPct%`).
- * - Temporarily treats the evaluated copy as active ONLY for this read-only replay pass
- *   (so disabled drafts can be tested without mutating or enabling the persisted rule!).
- * - Missing required condition fields NEVER coerce to `0.0` and ALWAYS stay in the denominator.
+ * - Evaluates chronological per-`(symbol, timeframe)` lookback windows (up to 20 bars back)
+ *   so `DELTA_GTE`, `DELTA_LTE`, `BECAME`, and `CHANGED_FROM_TO` evaluate accurately.
+ * - Rules with empty/null `symbolScope` evaluate across the FULL active universe.
+ * - Temporarily treats the rule copy as enabled ONLY for this read-only replay pass.
+ * - Missing fields or insufficient lookback history NEVER coerce to `0.0`.
  * - Enforces `cooldownScans` chronologically per `(symbol, timeframe)` series.
  */
 object RuleEvaluationRunner {
 
     fun evaluateSnapshots(
-        rule: ResearchRule,
+        record: ResearchRuleRecord,
         snapshots: List<TelemetrySnapshot>,
         source: EvaluationSource,
         evaluatedAtMs: Long = System.currentTimeMillis(),
-        approxTolerancePct: Double = 0.05
+        maxLookbackWindow: Int = SnapshotLookbackBuffer.DEFAULT_MAX_BARS_PER_SERIES
     ): RuleEvaluationRunReport {
-        // Replay evaluates the rule even if saved DISABLED, without modifying the stored rule.
-        val replayRule = rule.copy(enabled = true)
-        val scopeLabel = replayRule.symbolScope?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
-            ?: "All Symbols"
+        val replayRule = record.rule.copy(enabled = true)
+        val scopeRaw = record.symbolScope?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotEmpty() }
+        val scopeLabel = scopeRaw ?: "All Symbols"
+        val tfScope = replayRule.resolvedTimeframeScope()
 
         val scoped = snapshots.filter { snap ->
-            val symOk = replayRule.symbolScope.isNullOrBlank() ||
-                snap.symbol.equals(replayRule.symbolScope, ignoreCase = true)
-            val tfOk = replayRule.timeframeScope == null ||
-                snap.timeframe.equals(replayRule.timeframeScope.apiValue, ignoreCase = true)
+            val symOk = scopeRaw == null || snap.symbol.equals(scopeRaw, ignoreCase = true)
+            val tfOk = tfScope == null || snap.timeframe.equals(tfScope.apiValue, ignoreCase = true)
             symOk && tfOk
         }
 
         val scannedSymbolsSet = scoped.mapTo(LinkedHashSet()) { it.symbol.uppercase(Locale.US) }
         val symbolsWithMissingSet = LinkedHashSet<String>()
-
-        // Chronological grouping per (symbol, timeframe) for honest cooldownScans tracking.
         val bySeries = scoped.groupBy { "${it.symbol.uppercase(Locale.US)}|${it.timeframe.lowercase(Locale.US)}" }
 
         val acceptedMatches = ArrayList<RuleEvaluationMatch>()
         var skippedMissing = 0
         var suppressedCooldown = 0
         val missingCounts = LinkedHashMap<String, Int>()
-
         val cooldown = replayRule.cooldownScans.coerceAtLeast(0)
+        val windowCap = (maxLookbackWindow + 1).coerceAtLeast(1)
 
         for ((_, seriesRows) in bySeries) {
             val ordered = seriesRows.sortedWith(
@@ -95,7 +86,9 @@ object RuleEvaluationRunner {
             var lastMatchScanIdx: Int? = null
 
             ordered.forEachIndexed { idx, snap ->
-                val res = ResearchRuleEvaluator.evaluate(replayRule, snap, approxTolerancePct)
+                val startIdx = (idx - windowCap + 1).coerceAtLeast(0)
+                val historyWindow = ordered.subList(startIdx, idx + 1)
+                val res = ResearchRuleEvaluator.evaluate(replayRule, historyWindow, scopeRaw)
                 for (mf in res.missingFields) {
                     missingCounts[mf] = (missingCounts[mf] ?: 0) + 1
                 }
@@ -113,8 +106,6 @@ object RuleEvaluationRunner {
                                     evaluatedConditions = res.evaluatedConditions,
                                     matchedConditions = res.matchedConditions,
                                     missingFields = res.missingFields,
-                                    matchMode = res.matchMode,
-                                    matchPct = res.matchPct,
                                     passedConditions = res.passedConditions,
                                     failedConditions = res.failedConditions
                                 )
@@ -129,10 +120,9 @@ object RuleEvaluationRunner {
             }
         }
 
-        val sortedMatches = acceptedMatches.sortedWith(
-            compareByDescending<RuleEvaluationMatch> { it.matchPct }
-                .thenByDescending { it.snapshot.barCloseTimeMs.takeIf { ts -> ts > 0L } ?: it.snapshot.capturedAtMs }
-        )
+        val sortedMatches = acceptedMatches.sortedByDescending {
+            it.snapshot.barCloseTimeMs.takeIf { ts -> ts > 0L } ?: it.snapshot.capturedAtMs
+        }
         val matchedSymbolsSet = sortedMatches.mapTo(LinkedHashSet()) { it.snapshot.symbol.uppercase(Locale.US) }
         val symbolsSkippedOnlyMissing = symbolsWithMissingSet.count { it !in matchedSymbolsSet }
         val bySymbol = sortedMatches.groupingBy { it.snapshot.symbol }.eachCount()
@@ -143,10 +133,10 @@ object RuleEvaluationRunner {
             .associate { it.key to it.value }
 
         return RuleEvaluationRunReport(
-            ruleId = rule.id,
-            ruleName = rule.name,
-            ruleRevision = rule.revision,
-            ruleDirection = rule.direction,
+            ruleId = record.id,
+            ruleName = record.name,
+            ruleRevision = record.revision,
+            ruleDirection = record.direction,
             source = source,
             evaluatedAtMs = evaluatedAtMs,
             totalRowsScanned = scoped.size,
@@ -159,9 +149,7 @@ object RuleEvaluationRunner {
             symbolsScanned = scannedSymbolsSet.size,
             symbolsMatched = matchedSymbolsSet.size,
             symbolsSkippedMissing = symbolsSkippedOnlyMissing,
-            symbolScopeLabel = scopeLabel,
-            matchMode = rule.matchMode,
-            minMatchPct = rule.minMatchPct
+            symbolScopeLabel = scopeLabel
         )
     }
 }

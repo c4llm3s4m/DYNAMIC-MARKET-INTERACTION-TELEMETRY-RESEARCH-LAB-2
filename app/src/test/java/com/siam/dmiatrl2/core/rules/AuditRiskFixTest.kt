@@ -69,34 +69,31 @@ class AuditRiskFixTest {
     )
 
     @Test
-    fun ruleValidatorAndEvaluator_failLoudlyOnDeltaOperators() {
-        for (op in listOf(ConditionOp.DELTA_GTE, ConditionOp.DELTA_LTE)) {
-            val rule = ResearchRule(
+    fun ruleValidatorAndEvaluator_requireLookbackAndComputeDeltasHonestly() {
+        for (op in listOf(NumericOp.DELTA_GTE, NumericOp.DELTA_LTE)) {
+            val badRule = TelemetryRule(
+                id = "r-delta-bad-$op",
+                name = "Delta Zero Lookback",
+                enabled = true,
+                conditions = ConditionGroup(
+                    all = listOf(NumericCondition(field = NumericField.STRUCT, op = op, value = 10.0, lookbackScans = 0))
+                )
+            )
+            val badValidation = RuleValidator.validate(badRule)
+            assertFalse("Validator must reject $op with lookbackScans=0", badValidation.isValid)
+            assertTrue(badValidation.errors.any { it.contains("lookbackScans") && it.contains(op.name) })
+
+            val rule = TelemetryRule(
                 id = "r-delta-$op",
                 name = "Delta Test",
                 enabled = true,
-                groups = listOf(
-                    RuleConditionGroup(
-                        id = "g1",
-                        conditions = listOf(
-                            RuleCondition(
-                                fieldId = "STRUCT",
-                                fieldType = FieldValueType.NUMBER,
-                                op = op,
-                                numericValue = 10.0,
-                                lookbackScans = 3
-                            )
-                        )
-                    )
+                conditions = ConditionGroup(
+                    all = listOf(NumericCondition(field = NumericField.STRUCT, op = op, value = 10.0, lookbackScans = 1))
                 )
             )
-            val validation = RuleValidator.validate(rule)
-            assertFalse("Validator must reject $op", validation.isValid)
-            assertTrue(
-                "Error must mention lookbackScans / not yet implemented",
-                validation.errors.any { it.contains("lookbackScans") && it.contains(op.name) }
-            )
-            val eval = ResearchRuleEvaluator.evaluate(rule, sampleSnapshot(1_735_200_299_999L, struct = 80.0))
+            assertTrue(RuleValidator.validate(rule).isValid)
+            // Single bar has no lookback -> must fail honestly instead of comparing raw level
+            val eval = ResearchRuleEvaluator.evaluate(rule, listOf(sampleSnapshot(1_735_200_299_999L, struct = 80.0)))
             assertFalse("Evaluator must never silently compare raw level for $op", eval.matched)
         }
     }
@@ -155,16 +152,13 @@ class AuditRiskFixTest {
         val recorder = LocalRuleEventRecorder(
             BoundedRecordingConfig(preTriggerPoints = 0, postTriggerPoints = 2, samplingIntervalMs = 60_000L)
         )
-        val rule = ResearchRule(
-            id = "r-int", name = "Interval Rule", enabled = true,
-            direction = RuleDirection.NEUTRAL, cooldownScans = 3, trackOutcomeMinutes = 10,
-            groups = listOf(
-                RuleConditionGroup(
-                    conditions = listOf(
-                        RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GTE, numericValue = 70.0)
-                    )
-                )
-            )
+        val rule = ResearchRuleRecord(
+            rule = TelemetryRule(
+                id = "r-int", name = "Interval Rule", enabled = true, cooldownScans = 3,
+                conditions = ConditionGroup(all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 70.0))),
+                actions = listOf(RecordEventAction("INT"), TagEventAction("INT", trackOutcomeMinutes = 10))
+            ),
+            metadata = ResearchRuleMetadata(direction = RuleDirection.NEUTRAL)
         )
 
         val trig = recorder.onSnapshot(sampleSnapshot(t0, struct = 80.0), listOf(rule))
@@ -201,16 +195,13 @@ class AuditRiskFixTest {
     @Test
     fun restartSafety_preventsReTriggerOnSameClosedBarAndPreservesPriorEventConfig() {
         val t0 = 1_735_200_299_999L
-        val rule = ResearchRule(
-            id = "r-restart", name = "Restart Rule", enabled = true,
-            direction = RuleDirection.BULLISH, cooldownScans = 2, trackOutcomeMinutes = 15,
-            groups = listOf(
-                RuleConditionGroup(
-                    conditions = listOf(
-                        RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GTE, numericValue = 70.0)
-                    )
-                )
-            )
+        val rule = ResearchRuleRecord(
+            rule = TelemetryRule(
+                id = "r-restart", name = "Restart Rule", enabled = true, cooldownScans = 2,
+                conditions = ConditionGroup(all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 70.0))),
+                actions = listOf(RecordEventAction("RST"), TagEventAction("RST", trackOutcomeMinutes = 15))
+            ),
+            metadata = ResearchRuleMetadata(direction = RuleDirection.BULLISH)
         )
 
         val recorder1 = LocalRuleEventRecorder(

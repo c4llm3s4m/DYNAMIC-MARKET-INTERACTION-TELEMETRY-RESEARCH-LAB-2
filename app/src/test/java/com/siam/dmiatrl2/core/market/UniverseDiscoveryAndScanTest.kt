@@ -5,15 +5,17 @@ import com.siam.dmiatrl2.core.chart.BinanceRateLimiter
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.chart.MarketSymbol
 import com.siam.dmiatrl2.core.chart.RateLimitMode
-import com.siam.dmiatrl2.core.rules.ConditionOp
+import com.siam.dmiatrl2.core.rules.ConditionGroup
 import com.siam.dmiatrl2.core.rules.EvaluationSource
-import com.siam.dmiatrl2.core.rules.FieldValueType
-import com.siam.dmiatrl2.core.rules.ResearchRule
-import com.siam.dmiatrl2.core.rules.RuleCondition
-import com.siam.dmiatrl2.core.rules.RuleConditionGroup
+import com.siam.dmiatrl2.core.rules.LeanTelemetryDraftBuilder
+import com.siam.dmiatrl2.core.rules.NumericCondition
+import com.siam.dmiatrl2.core.rules.NumericField
+import com.siam.dmiatrl2.core.rules.NumericOp
+import com.siam.dmiatrl2.core.rules.ResearchRuleMetadata
+import com.siam.dmiatrl2.core.rules.ResearchRuleRecord
 import com.siam.dmiatrl2.core.rules.RuleDirection
 import com.siam.dmiatrl2.core.rules.RuleEvaluationRunner
-import com.siam.dmiatrl2.core.rules.TelemetryToRuleBuilder
+import com.siam.dmiatrl2.core.rules.TelemetryRule
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
@@ -91,32 +93,24 @@ class UniverseDiscoveryAndScanTest {
             snap("DOGEUSDT", "15m", struct = 40.0, barCloseMs = 1_000L)
         )
 
-        // Seed from a BTCUSDT snapshot: Method 3 MUST default symbolScope = null while preserving provenance.
-        val seeded = TelemetryToRuleBuilder.buildDraftFromSnapshot(snaps.first(), direction = RuleDirection.BULLISH)
+        // Seed from a BTCUSDT snapshot: defaults symbolScope = null while preserving provenance.
+        val session = LeanTelemetryDraftBuilder.sessionFromSnapshot(snaps.first())
+        val seeded = LeanTelemetryDraftBuilder.buildRuleRecord(session, setOf("STRUCT"), direction = RuleDirection.BULLISH)
         assertNull(seeded.symbolScope)
-        assertEquals("BTCUSDT", seeded.provenance?.symbol)
+        assertEquals("BTCUSDT", seeded.metadata.provenance?.symbol)
 
-        val ruleAll = ResearchRule(
-            id = "r-all",
-            name = "High Struct Cross-Symbol",
-            enabled = false,
-            direction = RuleDirection.BULLISH,
-            symbolScope = null,
-            timeframeScope = ChartTimeframe.M15,
-            cooldownScans = 0,
-            groups = listOf(
-                RuleConditionGroup(
-                    id = "grp-1",
-                    conditions = listOf(
-                        RuleCondition(
-                            fieldId = "STRUCT",
-                            fieldType = FieldValueType.NUMBER,
-                            op = ConditionOp.GTE,
-                            numericValue = 70.0
-                        )
-                    )
+        val ruleAll = ResearchRuleRecord(
+            rule = TelemetryRule(
+                id = "r-all",
+                name = "High Struct Cross-Symbol",
+                enabled = false,
+                timeframeFilter = ChartTimeframe.M15.apiValue,
+                cooldownScans = 0,
+                conditions = ConditionGroup(
+                    all = listOf(NumericCondition(field = NumericField.STRUCT, op = NumericOp.GTE, value = 70.0))
                 )
-            )
+            ),
+            metadata = ResearchRuleMetadata(direction = RuleDirection.BULLISH, symbolScope = null)
         )
         val reportAll = RuleEvaluationRunner.evaluateSnapshots(ruleAll, snaps, EvaluationSource.LIVE_SNAPSHOTS)
         assertEquals("All Symbols", reportAll.symbolScopeLabel)
@@ -126,11 +120,19 @@ class UniverseDiscoveryAndScanTest {
         assertEquals(setOf("BTCUSDT", "ETHUSDT"), reportAll.matchesBySymbol.keys)
 
         // Blank string also behaves as All Symbols
-        val reportBlank = RuleEvaluationRunner.evaluateSnapshots(ruleAll.copy(symbolScope = "  "), snaps, EvaluationSource.LIVE_SNAPSHOTS)
+        val reportBlank = RuleEvaluationRunner.evaluateSnapshots(
+            ruleAll.copy(metadata = ruleAll.metadata.copy(symbolScope = "  ")),
+            snaps,
+            EvaluationSource.LIVE_SNAPSHOTS
+        )
         assertEquals(2, reportBlank.symbolsMatched)
 
         // Explicit symbolScope restricts strictly to ETHUSDT
-        val reportScoped = RuleEvaluationRunner.evaluateSnapshots(ruleAll.copy(symbolScope = "ETHUSDT"), snaps, EvaluationSource.LIVE_SNAPSHOTS)
+        val reportScoped = RuleEvaluationRunner.evaluateSnapshots(
+            ruleAll.copy(metadata = ruleAll.metadata.copy(symbolScope = "ETHUSDT")),
+            snaps,
+            EvaluationSource.LIVE_SNAPSHOTS
+        )
         assertEquals("ETHUSDT", reportScoped.symbolScopeLabel)
         assertEquals(1, reportScoped.symbolsScanned)
         assertEquals(1, reportScoped.symbolsMatched)

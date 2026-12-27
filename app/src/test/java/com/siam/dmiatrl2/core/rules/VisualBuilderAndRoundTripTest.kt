@@ -45,159 +45,106 @@ class VisualBuilderAndRoundTripTest {
     )
 
     @Test
-    fun `numeric operators including BETWEEN inclusive and validation rejection work accurately`() {
+    fun `numeric Scanner-parity operators evaluate accurately`() {
         val snap = sampleSnapshot(struct = 70.0, oiDelta = -1.25)
 
         fun evalSingle(c: RuleCondition): Boolean {
-            val r = ResearchRule(
+            val r = TelemetryRule(
                 name = "Single",
                 enabled = true,
-                symbolScope = "BTCUSDT",
-                timeframeScope = ChartTimeframe.M5,
-                groups = listOf(RuleConditionGroup(id = "g1", conditions = listOf(c)))
+                timeframeFilter = ChartTimeframe.M5.apiValue,
+                conditions = ConditionGroup(all = listOf(c))
             )
-            return ResearchRuleEvaluator.evaluate(r, snap).matched
+            return ResearchRuleEvaluator.evaluate(r, listOf(snap), symbolScope = "BTCUSDT").matched
         }
 
-        assertTrue(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GT, numericValue = 69.9)))
-        assertFalse(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GT, numericValue = 70.0)))
-        assertTrue(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GTE, numericValue = 70.0)))
-        assertTrue(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.LT, numericValue = 70.1)))
-        assertTrue(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.LTE, numericValue = 70.0)))
-        assertTrue(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.EQ, numericValue = 70.0)))
-        assertTrue(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.NEQ, numericValue = 71.0)))
-        assertTrue(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.BETWEEN, minValue = 70.0, maxValue = 80.0)))
-        assertTrue(evalSingle(RuleCondition(fieldId = "OI_DELTA_PCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.BETWEEN, minValue = -2.0, maxValue = -1.25)))
-        assertFalse(evalSingle(RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.BETWEEN, minValue = 71.0, maxValue = 80.0)))
-
-        val badRange = RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.BETWEEN, minValue = 85.0, maxValue = 50.0)
-        assertNotNull(RuleValidator.validateCondition(badRange))
+        assertTrue(evalSingle(NumericCondition(NumericField.STRUCT, NumericOp.GT, 69.9)))
+        assertFalse(evalSingle(NumericCondition(NumericField.STRUCT, NumericOp.GT, 70.0)))
+        assertTrue(evalSingle(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 70.0)))
+        assertTrue(evalSingle(NumericCondition(NumericField.STRUCT, NumericOp.LT, 70.1)))
+        assertTrue(evalSingle(NumericCondition(NumericField.STRUCT, NumericOp.LTE, 70.0)))
+        assertTrue(evalSingle(NumericCondition(NumericField.STRUCT, NumericOp.EQ, 70.0)))
+        assertTrue(evalSingle(NumericCondition(NumericField.OI_DELTA_PCT, NumericOp.LTE, -1.25)))
+        assertNotNull(RuleValidator.validateCondition(NumericCondition(NumericField.STRUCT, NumericOp.DELTA_GTE, 5.0, lookbackScans = 0)))
     }
 
     @Test
     fun `out-of-slider typed values preserve exact precision without scientific notation or clamping`() {
-        val cond = RuleCondition(
-            fieldId = "OI_DELTA_PCT",
-            fieldType = FieldValueType.NUMBER,
-            op = ConditionOp.LT,
-            numericValue = -42.75
-        )
-        val hugeCond = RuleCondition(
-            fieldId = "LIVE_PRICE",
-            fieldType = FieldValueType.NUMBER,
-            op = ConditionOp.GTE,
-            numericValue = 1_234_567.89
-        )
+        val cond = NumericCondition(NumericField.OI_DELTA_PCT, NumericOp.LT, -42.75)
+        val hugeCond = NumericCondition(NumericField.LIVE_PRICE, NumericOp.GTE, 1_234_567.89)
         assertEquals("-42.75", formatPlainNumber(-42.75))
         assertEquals("1234567.89", formatPlainNumber(1_234_567.89))
 
-        val rule = ResearchRule(
+        val rule = TelemetryRule(
             name = "Out of range",
             enabled = true,
-            groups = listOf(RuleConditionGroup(conditions = listOf(cond, hugeCond)))
+            conditions = ConditionGroup(all = listOf(cond, hugeCond))
         )
         val roundTripped = RuleJsonCodec.decode(RuleJsonCodec.encode(rule)).getOrThrow()
-        assertEquals(-42.75, roundTripped.groups.first().conditions[0].numericValue!!, 1e-12)
-        assertEquals(1_234_567.89, roundTripped.groups.first().conditions[1].numericValue!!, 1e-9)
+        assertEquals(-42.75, (roundTripped.conditions.all[0] as NumericCondition).value, 1e-12)
+        assertEquals(1_234_567.89, (roundTripped.conditions.all[1] as NumericCondition).value, 1e-9)
     }
 
     @Test
-    fun `enum exact Scanner strings and multi-select IN operator validate and evaluate cleanly`() {
+    fun `enum exact Scanner strings and boolean IS validate and evaluate cleanly`() {
         assertTrue("NEW LONGS" in TelemetryFieldCatalog.OI_ACTIVE_REGIMES)
         assertTrue("EXPANSIVE SELLING" in TelemetryFieldCatalog.FLOW_REGIMES)
 
         val snap = sampleSnapshot(oiRegime = "NEW LONGS", flowRegime = "EXPANSIVE SELLING")
-        val inCond = RuleCondition(
-            fieldId = "OI_REGIME",
-            fieldType = FieldValueType.ENUM,
-            op = ConditionOp.IN,
-            enumValues = listOf("NEW LONGS", "SHORT EXIT")
-        )
-        val neqCond = RuleCondition(
-            fieldId = "FLOW_REGIME",
-            fieldType = FieldValueType.ENUM,
-            op = ConditionOp.NEQ,
-            enumValue = "BALANCED FLOW"
-        )
-        val boolCond = RuleCondition(
-            fieldId = "IS_CLEAN_BULL",
-            fieldType = FieldValueType.BOOLEAN,
-            op = ConditionOp.EQ,
-            booleanValue = true
-        )
-        val rule = ResearchRule(
+        val eqCond = EnumCondition(EnumField.OI_REGIME, EnumOp.EQ, "NEW LONGS")
+        val neqCond = EnumCondition(EnumField.FLOW_REGIME, EnumOp.NEQ, "BALANCED FLOW")
+        val boolCond = BooleanCondition(BooleanField.IS_CLEAN_BULL, BooleanOp.IS, true)
+
+        val rule = TelemetryRule(
             name = "Enum & Bool",
             enabled = true,
-            groups = listOf(RuleConditionGroup(logic = RuleLogicOp.AND, conditions = listOf(inCond, neqCond, boolCond)))
+            conditions = ConditionGroup(all = listOf(eqCond, neqCond, boolCond))
         )
-        assertNull(RuleValidator.validateCondition(inCond))
+        assertNull(RuleValidator.validateCondition(eqCond))
         assertTrue(ResearchRuleEvaluator.evaluate(rule, snap).matched)
         assertFalse(ResearchRuleEvaluator.evaluate(rule, sampleSnapshot(oiRegime = "NEW SHORTS")).matched)
 
-        val emptyIn = inCond.copy(enumValues = emptyList())
-        assertNotNull(RuleValidator.validateCondition(emptyIn))
+        assertNotNull(RuleValidator.validateCondition(eqCond.copy(value = "INVALID REGIME")))
     }
 
     @Test
-    fun `AND and OR group combinator semantics and lossless 3-method round-trip parity`() {
+    fun `ALL and ANY ConditionGroup semantics and lossless JSON-Visual round-trip parity`() {
         val snap = sampleSnapshot(struct = 62.0, oiDelta = -0.8, oiRegime = "NEW LONGS", flowRegime = "EXPANSIVE SELLING", isCleanBull = false)
 
-        // (STRUCT >= 60 AND OI_DELTA_PCT BETWEEN [-2, 0]) AND (FLOW_REGIME == "EXPANSIVE BUYING" OR OI_REGIME IN ["NEW LONGS"])
-        val grpA = RuleConditionGroup(
-            id = "grp-a",
-            logic = RuleLogicOp.AND,
-            conditions = listOf(
-                RuleCondition(fieldId = "STRUCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.GTE, numericValue = 60.0),
-                RuleCondition(fieldId = "OI_DELTA_PCT", fieldType = FieldValueType.NUMBER, op = ConditionOp.BETWEEN, minValue = -2.0, maxValue = 0.0)
-            )
-        )
-        val grpB = RuleConditionGroup(
-            id = "grp-b",
-            logic = RuleLogicOp.OR,
-            conditions = listOf(
-                RuleCondition(fieldId = "FLOW_REGIME", fieldType = FieldValueType.ENUM, op = ConditionOp.EQ, enumValue = "EXPANSIVE BUYING"),
-                RuleCondition(fieldId = "OI_REGIME", fieldType = FieldValueType.ENUM, op = ConditionOp.IN, enumValues = listOf("NEW LONGS", "LONG EXIT"))
-            )
-        )
-        val visualRule = ResearchRule(
+        val visualRule = TelemetryRule(
             id = "r-parity",
-            name = "Multi-Group Parity",
+            name = "All Any Parity",
             enabled = true,
-            direction = RuleDirection.BEARISH,
-            authoringPath = AuthoringPath.VISUAL_BUILDER,
-            symbolScope = "BTCUSDT",
-            timeframeScope = ChartTimeframe.M5,
+            timeframeFilter = ChartTimeframe.M5.apiValue,
             cooldownScans = 7,
-            trackOutcomeMinutes = 120,
-            rootLogic = RuleLogicOp.AND,
-            groups = listOf(grpA, grpB)
+            conditions = ConditionGroup(
+                all = listOf(
+                    NumericCondition(NumericField.STRUCT, NumericOp.GTE, 60.0),
+                    NumericCondition(NumericField.OI_DELTA_PCT, NumericOp.GTE, -2.0),
+                    NumericCondition(NumericField.OI_DELTA_PCT, NumericOp.LTE, 0.0)
+                ),
+                any = listOf(
+                    EnumCondition(EnumField.FLOW_REGIME, EnumOp.EQ, "EXPANSIVE BUYING"),
+                    EnumCondition(EnumField.OI_REGIME, EnumOp.EQ, "NEW LONGS")
+                )
+            ),
+            actions = listOf(
+                RecordEventAction(tag = "PARITY", includeHistoryScans = 8),
+                TagEventAction(tag = "PARITY", trackOutcomeMinutes = 120)
+            )
         )
-        val jsonRule = RuleJsonCodec.decode(RuleJsonCodec.encode(visualRule))
-            .getOrThrow()
-            .copy(authoringPath = AuthoringPath.JSON_EDITOR)
+        val jsonRule = RuleJsonCodec.decode(RuleJsonCodec.encode(visualRule)).getOrThrow()
+        assertEquals(visualRule, jsonRule)
 
-        val method3Draft = TelemetryToRuleBuilder.buildDraftFromSnapshot(snap, direction = RuleDirection.BEARISH)
-        assertFalse("Method 3 must always default to disabled", method3Draft.enabled)
-        assertEquals(ObservationProvenance.SCANNER_IPC_LIVE, method3Draft.provenance?.source)
-        assertEquals(1_700_000_299_999L, method3Draft.provenance?.referenceTimestampMs)
-
-        // Exact field/config round-trip
-        assertEquals(visualRule.direction, jsonRule.direction)
-        assertEquals(visualRule.cooldownScans, jsonRule.cooldownScans)
-        assertEquals(visualRule.trackOutcomeMinutes, jsonRule.trackOutcomeMinutes)
-        assertEquals(visualRule.timeframeScope, jsonRule.timeframeScope)
-        assertEquals(visualRule.rootLogic, jsonRule.rootLogic)
-        assertEquals(visualRule.groups, jsonRule.groups)
-
-        // Evaluator parity across Visual Builder & JSON Editor
         val visualEval = ResearchRuleEvaluator.evaluate(visualRule, snap)
         val jsonEval = ResearchRuleEvaluator.evaluate(jsonRule, snap)
         assertTrue(visualEval.matched)
         assertEquals(visualEval, jsonEval)
 
-        // Root AND vs Root OR check when grpB is tightened to fail
-        val failingGrpB = grpB.copy(conditions = listOf(grpB.conditions.first()))
-        assertFalse(ResearchRuleEvaluator.evaluate(visualRule.copy(groups = listOf(grpA, failingGrpB), rootLogic = RuleLogicOp.AND), snap).matched)
-        assertTrue(ResearchRuleEvaluator.evaluate(visualRule.copy(groups = listOf(grpA, failingGrpB), rootLogic = RuleLogicOp.OR), snap).matched)
+        // Tightening ANY to only the failing condition causes match to fail
+        val failingAny = visualRule.copy(
+            conditions = visualRule.conditions.copy(any = listOf(EnumCondition(EnumField.FLOW_REGIME, EnumOp.EQ, "EXPANSIVE BUYING")))
+        )
+        assertFalse(ResearchRuleEvaluator.evaluate(failingAny, snap).matched)
     }
 }

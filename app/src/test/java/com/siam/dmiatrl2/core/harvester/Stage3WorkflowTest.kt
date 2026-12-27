@@ -5,13 +5,16 @@ import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.chart.SqliteChartStore
 import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
 import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
-import com.siam.dmiatrl2.core.rules.ConditionOp
-import com.siam.dmiatrl2.core.rules.FieldValueType
-import com.siam.dmiatrl2.core.rules.ResearchRule
-import com.siam.dmiatrl2.core.rules.RuleCondition
-import com.siam.dmiatrl2.core.rules.RuleConditionGroup
+import com.siam.dmiatrl2.core.rules.ConditionGroup
+import com.siam.dmiatrl2.core.rules.NumericCondition
+import com.siam.dmiatrl2.core.rules.NumericField
+import com.siam.dmiatrl2.core.rules.NumericOp
+import com.siam.dmiatrl2.core.rules.RecordEventAction
+import com.siam.dmiatrl2.core.rules.ResearchRuleMetadata
+import com.siam.dmiatrl2.core.rules.ResearchRuleRecord
 import com.siam.dmiatrl2.core.rules.RuleDirection
-import com.siam.dmiatrl2.core.rules.RuleLogicOp
+import com.siam.dmiatrl2.core.rules.TagEventAction
+import com.siam.dmiatrl2.core.rules.TelemetryRule
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
@@ -76,28 +79,22 @@ class Stage3WorkflowTest {
         cooldownScans: Int = 2,
         trackOutcomeMinutes: Int = 10,
         minStruct: Double = 70.0
-    ) = ResearchRule(
-        id = id,
-        name = "Test $direction Rule",
-        enabled = true,
-        direction = direction,
-        timeframeScope = ChartTimeframe.M5,
-        cooldownScans = cooldownScans,
-        trackOutcomeMinutes = trackOutcomeMinutes,
-        groups = listOf(
-            RuleConditionGroup(
-                id = "grp-1",
-                logic = RuleLogicOp.AND,
-                conditions = listOf(
-                    RuleCondition(
-                        fieldId = "STRUCT",
-                        fieldType = FieldValueType.NUMBER,
-                        op = ConditionOp.GTE,
-                        numericValue = minStruct
-                    )
-                )
+    ) = ResearchRuleRecord(
+        rule = TelemetryRule(
+            id = id,
+            name = "Test $direction Rule",
+            enabled = true,
+            timeframeFilter = ChartTimeframe.M5.apiValue,
+            cooldownScans = cooldownScans,
+            conditions = ConditionGroup(
+                all = listOf(NumericCondition(field = NumericField.STRUCT, op = NumericOp.GTE, value = minStruct))
+            ),
+            actions = listOf(
+                RecordEventAction(tag = "TEST"),
+                TagEventAction(tag = "TEST", trackOutcomeMinutes = trackOutcomeMinutes)
             )
-        )
+        ),
+        metadata = ResearchRuleMetadata(direction = direction)
     )
 
     @Test
