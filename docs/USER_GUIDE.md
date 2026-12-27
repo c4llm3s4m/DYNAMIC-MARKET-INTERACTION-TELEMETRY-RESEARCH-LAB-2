@@ -66,7 +66,11 @@ Tap **`Studio`** in the chart header to open **Rule Studio & Harvester** (no Pap
 - Tracks forward outcomes linked to triggered local rules with provenance labels, compact filter bar, `MFE`/`MAE`, excursion timing (`minutesToMfe` / `minutesToMae`), and missing-field coverage.
 - `BULLISH` and `BEARISH` report directional returns; **`NEUTRAL`** reports **raw movement only (no win/loss label)**.
 - Tap any outcome card to open its linked trajectory sheet or seed Method 3.
-- Includes **`Trajectory Export`** (`.csv`, streaming; Scanner-parity rule performance & trajectory exports land in Batch C).
+- **Scanner-Parity CSV Exports** (RFC-4180, `Locale.US` plain decimals, honest blank cells `""` — missing or unavailable columns are never coerced to `0`/`0.0`/`false`):
+  - **`Export Outcomes CSV`** (Outcomes toolbar) — `scanner_outcomes_v2` (**33 columns**), one row per tracked outcome with forward/directional returns, trigger telemetry, `expectedSide`, and `exportSchemaVersion`.
+  - **`Export Bulk Trajectories CSV`** (Outcomes toolbar, streaming) — `scanner_outcome_trajectory_v2` (**147 columns**), `PRE` / `TRIGGER` / `POST` rows across all outcomes/events with outcome/coverage columns (`27 cols`), `preSummary*` (`14 cols`), and pure Scanner `ruleSnapshotJson` emitted on `TRIGGER` rows.
+  - **`Export Single CSV`** (each Outcome card + Trajectory sheet header) — `scanner_outcome_trajectory_v1` (**140 columns**), `PRE` / `TRIGGER` / `POST` rows for one outcome/event with summary/MFE/MAE, `preSummary*`, and `ruleSnapshotJson` repeated on every row.
+  - Note: All 24 market-breadth `mkt*` columns and Scanner-only fields absent on `TrajectoryPoint` (e.g., `pendingStage`, `smpeRegime`, `globalLsRatio`, `rawStruct`, `exitClassification`) are emitted honestly blank.
 
 ---
 

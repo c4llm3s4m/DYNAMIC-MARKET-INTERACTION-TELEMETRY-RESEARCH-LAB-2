@@ -99,8 +99,14 @@ fun RuleStudioSheet(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
-    val trajExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
-        if (uri != null) viewModel.exportToUri(AllowedExportType.TRAJECTORY_EXPORT, uri)
+    val outcomesExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null) viewModel.exportToUri(AllowedExportType.OUTCOMES_SUMMARY_CSV, uri)
+    }
+    val bulkTrajExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null) viewModel.exportToUri(AllowedExportType.BULK_TRAJECTORIES_CSV, uri)
+    }
+    val singleTrajExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri != null) viewModel.exportToUri(AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV, uri)
     }
 
     Dialog(
@@ -186,7 +192,12 @@ fun RuleStudioSheet(
                 StudioTab.OUTCOMES -> OutcomesTabContent(
                     state = state,
                     viewModel = viewModel,
-                    onExportTrajectories = { trajExportLauncher.launch("dmiatrl2_trajectories.csv") }
+                    onExportOutcomes = { outcomesExportLauncher.launch("dmiatrl2_outcomes.csv") },
+                    onExportBulkTrajectories = { bulkTrajExportLauncher.launch("dmiatrl2_bulk_trajectories.csv") },
+                    onExportSingleOutcome = { outcome ->
+                        val filename = viewModel.prepareSingleOutcomeExport(outcome = outcome)
+                        singleTrajExportLauncher.launch(filename)
+                    }
                 )
             }
         }
@@ -196,6 +207,10 @@ fun RuleStudioSheet(
         TrajectoryTableDialog(
             event = ev,
             onCreateRuleFromRow = { pt -> viewModel.seedMethod3FromTrajectoryPoint(ev, pt) },
+            onExportSingleCsv = {
+                val filename = viewModel.prepareSingleOutcomeExport(event = ev)
+                singleTrajExportLauncher.launch(filename)
+            },
             onDismiss = { viewModel.dismissTrajectory() }
         )
     }
@@ -921,7 +936,9 @@ private fun EventsTabContent(state: RuleStudioUiState, viewModel: RuleStudioView
 private fun OutcomesTabContent(
     state: RuleStudioUiState,
     viewModel: RuleStudioViewModel,
-    onExportTrajectories: () -> Unit
+    onExportOutcomes: () -> Unit,
+    onExportBulkTrajectories: () -> Unit,
+    onExportSingleOutcome: (com.siam.dmiatrl2.core.harvester.TrackedOutcome) -> Unit
 ) {
     val filtered = remember(state.outcomes, state.outcomesFilter) {
         ResearchListFilters.filterOutcomes(state.outcomes, state.outcomesFilter)
@@ -931,14 +948,17 @@ private fun OutcomesTabContent(
             filter = state.outcomesFilter,
             onUpdate = viewModel::updateOutcomesFilter
         )
+        Text("${filtered.size}/${state.outcomes.size} outcome(s)", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("${filtered.size}/${state.outcomes.size} outcome(s)", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-            OutlinedButton(onClick = onExportTrajectories) {
-                Text(AllowedExportType.TRAJECTORY_EXPORT.label, fontSize = 10.sp, color = AccentCyan)
+            OutlinedButton(onClick = onExportOutcomes) {
+                Text(AllowedExportType.OUTCOMES_SUMMARY_CSV.label, fontSize = 10.sp, color = AccentCyan, maxLines = 1)
+            }
+            OutlinedButton(onClick = onExportBulkTrajectories) {
+                Text(AllowedExportType.BULK_TRAJECTORIES_CSV.label, fontSize = 10.sp, color = AccentCyan, maxLines = 1)
             }
         }
         if (filtered.isEmpty()) {
@@ -990,10 +1010,21 @@ private fun OutcomesTabContent(
                             }
                             val provLabel = linkedTraj?.provenance?.label
                                 ?: if (o.outcomeId.startsWith("out-local-")) "Local Engine" else "Imported Archive"
-                            Text(
-                                "$provLabel · " + if (linkedTraj != null) "Tap to open trajectory (${linkedTraj.points.size} pts)" else "Tap to seed Method 3",
-                                color = if (linkedTraj != null) BullGreen else TextSec, fontSize = 9.sp
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    "$provLabel · " + if (linkedTraj != null) "Tap to open trajectory (${linkedTraj.points.size} pts)" else "Tap to seed Method 3",
+                                    color = if (linkedTraj != null) BullGreen else TextSec,
+                                    fontSize = 9.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                OutlinedButton(onClick = { onExportSingleOutcome(o) }) {
+                                    Text(AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV.label, fontSize = 9.sp, color = AccentCyan, maxLines = 1)
+                                }
+                            }
                         }
                     }
                 }

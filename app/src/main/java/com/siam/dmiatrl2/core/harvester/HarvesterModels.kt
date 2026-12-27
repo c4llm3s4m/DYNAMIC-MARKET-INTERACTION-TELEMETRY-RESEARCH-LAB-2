@@ -30,13 +30,14 @@ enum class OutcomeStatus(val label: String) {
 }
 
 /**
- * Export types currently permitted in DMIATRL2.
- * ML Harvest export was removed in Batch A; Scanner-parity rule performance
- * and trajectory exports replace this in Batch C.
+ * Scanner-parity CSV export formats matching PerpRadarScanner's `RuleEventRecorder.kt`
+ * (33-col outcomes summary, 140-col single-outcome trajectory, 147-col bulk trajectories).
  */
 @Serializable
 enum class AllowedExportType(val label: String) {
-    TRAJECTORY_EXPORT("Trajectory Export")
+    OUTCOMES_SUMMARY_CSV("Export Outcomes CSV"),
+    SINGLE_OUTCOME_TRAJECTORY_CSV("Export Single CSV"),
+    BULK_TRAJECTORIES_CSV("Export Bulk Trajectories CSV")
 }
 
 /**

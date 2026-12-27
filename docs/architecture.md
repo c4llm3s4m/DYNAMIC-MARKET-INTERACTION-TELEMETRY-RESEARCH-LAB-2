@@ -73,7 +73,11 @@ com.siam.dmiatrl2
 - Bounded recording config (`BoundedRecordingConfig`: pre/post counts, interval, cooldown, concurrent sessions, RAM buffer cap, retention days, minimum free space).
 - Recording statuses: `COLLECTING`, `COMPLETE`, `INTERRUPTED`, `INCOMPLETE`.
 - Outcomes: `BULLISH` (`+raw`), `BEARISH` (`-raw`), `NEUTRAL` (preserves raw `mfePct`/`maePct`, excluded from win rate / avg edge).
-- **Exports (`AllowedExportType`):** Currently **`TRAJECTORY_EXPORT`** only *(Scanner-parity rule performance & trajectory CSV exports replace this in Batch C; `ML_HARVEST_EXPORT` removed in Batch A)*.
+- **Exports (`AllowedExportType` — `ScannerParityExporter`):**
+  - `OUTCOMES_SUMMARY_CSV` — `scanner_outcomes_v2` (**33 columns**)
+  - `SINGLE_OUTCOME_TRAJECTORY_CSV` — `scanner_outcome_trajectory_v1` (**140 columns**)
+  - `BULK_TRAJECTORIES_CSV` — `scanner_outcome_trajectory_v2` (**147 columns**, streaming)
+  - Emits honest blank cells (`""`) for all 24 `mkt*` columns and any field absent on `TrajectoryPoint` (never coerced to `0`, `0.0`, or `false`). `ML_HARVEST_EXPORT` removed in Batch A; `RestrictedExporter` / `TRAJECTORY_EXPORT` replaced in Batch C.
 
 ---
 

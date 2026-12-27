@@ -5,7 +5,7 @@ import com.siam.dmiatrl2.core.harvester.AllowedExportType
 import com.siam.dmiatrl2.core.harvester.OutcomeCalculator
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
 import com.siam.dmiatrl2.core.harvester.RecordingStatus
-import com.siam.dmiatrl2.core.harvester.RestrictedExporter
+import com.siam.dmiatrl2.core.harvester.ScannerParityExporter
 import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
 import com.siam.dmiatrl2.core.harvester.TrajectoryRole
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
@@ -109,10 +109,14 @@ class RuleStudioAndExportTest {
     }
 
     @Test
-    fun `RestrictedExporter allows ONLY Trajectory export after ML Harvest removal`() {
+    fun `ScannerParityExporter exposes exactly the 3 Scanner-parity CSV exports`() {
         assertEquals(
-            listOf(AllowedExportType.TRAJECTORY_EXPORT),
-            RestrictedExporter.allowedTypes
+            listOf(
+                AllowedExportType.OUTCOMES_SUMMARY_CSV,
+                AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV,
+                AllowedExportType.BULK_TRAJECTORIES_CSV
+            ),
+            ScannerParityExporter.allowedTypes
         )
         val ev = RecordedObservationEvent(
             eventId = "e1",
@@ -120,18 +124,23 @@ class RuleStudioAndExportTest {
             timeframe = ChartTimeframe.M5,
             triggerTimestampMs = 1000L,
             capturedAtMs = 1000L,
-            provenance = ObservationProvenance.SCANNER_IPC_LIVE,
+            provenance = ObservationProvenance.DMIATRL2_LOCAL_ENGINE,
             availability = TelemetryAvailability.PARTIAL,
             recordingStatus = RecordingStatus.COMPLETE,
             points = listOf(
-                TrajectoryPoint(0, TrajectoryRole.TRIGGER, 1000L, 1000L, true, 50_000.0, ObservationProvenance.SCANNER_IPC_LIVE, TelemetryAvailability.PARTIAL, numericValues = mapOf("STRUCT" to 70.0), missingFields = listOf("SMPE_RATIO"))
+                TrajectoryPoint(0, TrajectoryRole.TRIGGER, 1000L, 1000L, true, 50_000.0, ObservationProvenance.DMIATRL2_LOCAL_ENGINE, TelemetryAvailability.PARTIAL, numericValues = mapOf("STRUCT" to 70.0), missingFields = listOf("SMPE_RATIO"))
             )
         )
-        val out = ByteArrayOutputStream()
-        val count = RestrictedExporter.exportTrajectoriesCsv(listOf(ev), out)
-        assertEquals(1, count)
-        val csv = out.toString(Charsets.UTF_8.name())
-        assertTrue(csv.contains("SCANNER_IPC_LIVE"))
-        assertTrue(csv.contains("SMPE_RATIO"))
+        val singleOut = ByteArrayOutputStream()
+        assertEquals(1, ScannerParityExporter.exportSingleOutcomeCsv(null, ev, singleOut))
+        val singleLines = singleOut.toString(Charsets.UTF_8.name()).trimEnd().lines()
+        assertEquals(2, singleLines.size)
+        assertTrue(singleLines[1].contains("scanner_outcome_trajectory_v1"))
+
+        val bulkOut = ByteArrayOutputStream()
+        assertEquals(1, ScannerParityExporter.writeBulkTrajectoriesCsv(emptyList(), listOf(ev), bulkOut))
+        val bulkLines = bulkOut.toString(Charsets.UTF_8.name()).trimEnd().lines()
+        assertEquals(2, bulkLines.size)
+        assertTrue(bulkLines[1].contains("scanner_outcome_trajectory_v2"))
     }
 }

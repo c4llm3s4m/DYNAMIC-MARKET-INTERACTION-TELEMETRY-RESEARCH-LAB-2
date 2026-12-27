@@ -16,7 +16,7 @@ import com.siam.dmiatrl2.core.harvester.LocalMarketScheduler
 import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
 import com.siam.dmiatrl2.core.harvester.ResearchFilterState
-import com.siam.dmiatrl2.core.harvester.RestrictedExporter
+import com.siam.dmiatrl2.core.harvester.ScannerParityExporter
 import com.siam.dmiatrl2.core.harvester.SchedulerState
 import com.siam.dmiatrl2.core.harvester.SqliteResearchStore
 import com.siam.dmiatrl2.core.harvester.TrackedOutcome
@@ -119,7 +119,7 @@ data class RuleStudioUiState(
     val recordingConfig: BoundedRecordingConfig = BoundedRecordingConfig(),
     val isBusy: Boolean = false,
     val notice: String? = null,
-    val allowedExportTypes: List<AllowedExportType> = RestrictedExporter.allowedTypes
+    val allowedExportTypes: List<AllowedExportType> = ScannerParityExporter.allowedTypes
 )
 
 class RuleStudioViewModel(application: Application) : AndroidViewModel(application) {
@@ -956,23 +956,83 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    /** Trajectory export writer (Scanner-parity exports land in Batch C). */
+    private var pendingSingleExport: Pair<TrackedOutcome?, RecordedObservationEvent?>? = null
+
+    /**
+     * Stages the outcome/event pair for the next [AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV]
+     * SAF write and returns a sanitized suggested filename.
+     */
+    fun prepareSingleOutcomeExport(
+        outcome: TrackedOutcome? = null,
+        event: RecordedObservationEvent? = null
+    ): String {
+        val state = _uiState.value
+        val resolvedOutcome = outcome ?: event?.let { ev ->
+            state.outcomes.firstOrNull { it.eventId == ev.eventId }
+                ?: state.outcomes.firstOrNull { "traj-${it.outcomeId}" == ev.eventId }
+        }
+        val resolvedEvent = event ?: resolvedOutcome?.let { findTrajectoryForOutcome(it) }
+        pendingSingleExport = resolvedOutcome to resolvedEvent
+        val sym = (resolvedOutcome?.symbol ?: resolvedEvent?.symbol ?: "trajectory")
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val tf = (resolvedOutcome?.timeframe?.apiValue ?: resolvedEvent?.timeframe?.apiValue ?: "tf")
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val idPart = (resolvedOutcome?.outcomeId ?: resolvedEvent?.eventId ?: "single")
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .take(28)
+        return "dmiatrl2_${sym}_${tf}_${idPart}.csv"
+    }
+
+    /** Scanner-parity CSV export writer (33 / 140 / 147 cols). */
     fun exportToUri(type: AllowedExportType, uri: Uri) {
+        val snapshotState = _uiState.value
+        val stagedSingle = if (type == AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV) {
+            pendingSingleExport.also { pendingSingleExport = null }
+        } else {
+            null
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val count = withContext(Dispatchers.IO) {
+                if (type == AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV &&
+                    (stagedSingle == null || (stagedSingle.first == null && stagedSingle.second == null))
+                ) {
+                    return@withContext -2
+                }
                 val os = getApplication<Application>().contentResolver.openOutputStream(uri)
                     ?: return@withContext -1
                 os.use { out ->
                     when (type) {
-                        AllowedExportType.TRAJECTORY_EXPORT -> RestrictedExporter.exportTrajectoriesCsv(_uiState.value.events, out, _uiState.value.outcomes)
+                        AllowedExportType.OUTCOMES_SUMMARY_CSV -> ScannerParityExporter.exportOutcomesCsv(
+                            outcomes = snapshotState.outcomes,
+                            events = snapshotState.events,
+                            output = out,
+                            rules = snapshotState.rules
+                        )
+                        AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV -> ScannerParityExporter.exportSingleOutcomeCsv(
+                            outcome = stagedSingle?.first,
+                            event = stagedSingle?.second,
+                            output = out,
+                            rules = snapshotState.rules
+                        )
+                        AllowedExportType.BULK_TRAJECTORIES_CSV -> ScannerParityExporter.writeBulkTrajectoriesCsv(
+                            outcomes = snapshotState.outcomes,
+                            events = snapshotState.events,
+                            output = out,
+                            rules = snapshotState.rules
+                        )
                     }
                 }
+            }
+            val msg = when {
+                count >= 0 -> "${type.label}: exported $count row(s)."
+                count == -2 -> "${type.label}: no outcome or trajectory selected."
+                else -> "${type.label}: failed to open output stream."
             }
             _uiState.update {
                 it.copy(
                     isBusy = false,
-                    notice = if (count >= 0) "${type.label}: exported $count row(s)." else "${type.label}: failed to open output stream."
+                    notice = msg
                 )
             }
         }

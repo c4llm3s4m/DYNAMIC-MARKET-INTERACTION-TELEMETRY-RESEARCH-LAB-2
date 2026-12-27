@@ -7,7 +7,7 @@ import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
 import com.siam.dmiatrl2.core.harvester.OutcomeStatus
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
 import com.siam.dmiatrl2.core.harvester.RecordingStatus
-import com.siam.dmiatrl2.core.harvester.RestrictedExporter
+import com.siam.dmiatrl2.core.harvester.ScannerParityExporter
 import com.siam.dmiatrl2.core.harvester.TrackedOutcome
 import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
 import com.siam.dmiatrl2.core.harvester.TrajectoryRole
@@ -99,7 +99,7 @@ class AuditRiskFixTest {
     }
 
     @Test
-    fun restrictedExporter_includesAllNumericsEnumsBooleansAndOutcomeMfeMae() {
+    fun scannerParityExporter_includesAllNumericsEnumsBooleansAndOutcomeMfeMae() {
         val snap = sampleSnapshot(1_735_200_299_999L)
         val ev = RecordedObservationEvent(
             eventId = "ev-1", ruleId = "r1", ruleName = "Bull Rule", direction = RuleDirection.BULLISH,
@@ -128,22 +128,27 @@ class AuditRiskFixTest {
             mfePct = 2.5, maePct = -0.5, minutesToMfe = 4.0, minutesToMae = 1.0
         )
 
-        val trajOut = ByteArrayOutputStream()
-        assertEquals(1, RestrictedExporter.exportTrajectoriesCsv(listOf(ev), trajOut, listOf(outcome)))
-        val trajLines = trajOut.toString(Charsets.UTF_8.name()).trim().lines()
-        val trajHeaders = CsvLineParser.parseCsvLine(trajLines[0])
-        val trajRow = CsvLineParser.parseCsvLine(trajLines[1])
+        val singleOut = ByteArrayOutputStream()
+        assertEquals(1, ScannerParityExporter.exportSingleOutcomeCsv(outcome, ev, singleOut))
+        val singleLines = singleOut.toString(Charsets.UTF_8.name()).trim().lines()
+        val singleHeaders = CsvLineParser.parseCsvLine(singleLines[0])
+        val singleRow = CsvLineParser.parseCsvLine(singleLines[1])
+        assertEquals(140, singleHeaders.size)
+        assertEquals(140, singleRow.size)
         for (col in listOf(
-            "SMPE_RATIO", "VOL_SCALE", "RAW_INTENSITY", "MARK_INDEX_BASIS", "FUNDING_RATE",
-            "BEAR_SUB_STAGE", "OI_20B_REGIME", "CONSENSUS", "INTENT", "TRADEABILITY_TIER",
-            "IS_CLEAN_BULL", "IS_DEAD_MARKET", "SQUEEZE_RISK", "mfePct", "maePct", "minutesToMfe", "minutesToMae"
+            "smpeRatio", "volScale", "rawIntensityYardstick", "markIndexBasisPct", "fundingRatePct",
+            "bearSubStage", "oiRegime20", "consensusState", "intentState", "tradeabilityTier",
+            "isCleanBull", "isDeadMarket", "maxFavorableExcursionPct", "maxAdverseExcursionPct",
+            "minutesToMfe", "minutesToMae"
         )) {
-            assertTrue("Trajectory CSV missing column $col", col in trajHeaders)
+            assertTrue("Single trajectory CSV missing column $col", col in singleHeaders)
         }
-        assertEquals("2.5", trajRow[trajHeaders.indexOf("mfePct")])
-        assertEquals("-0.5", trajRow[trajHeaders.indexOf("maePct")])
-        assertEquals("true", trajRow[trajHeaders.indexOf("IS_CLEAN_BULL")])
-        assertEquals("", trajRow[trajHeaders.indexOf("IS_DEAD_MARKET")])
+        assertEquals("2.5000", singleRow[singleHeaders.indexOf("maxFavorableExcursionPct")])
+        assertEquals("-0.5000", singleRow[singleHeaders.indexOf("maxAdverseExcursionPct")])
+        assertEquals("4.0000", singleRow[singleHeaders.indexOf("minutesToMfe")])
+        assertEquals("1.0000", singleRow[singleHeaders.indexOf("minutesToMae")])
+        assertEquals("true", singleRow[singleHeaders.indexOf("isCleanBull")])
+        assertEquals("", singleRow[singleHeaders.indexOf("isDeadMarket")])
     }
 
     @Test

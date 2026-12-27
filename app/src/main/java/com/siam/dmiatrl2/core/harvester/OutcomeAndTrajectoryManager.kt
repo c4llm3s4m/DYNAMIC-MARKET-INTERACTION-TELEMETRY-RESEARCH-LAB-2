@@ -1,7 +1,9 @@
 package com.siam.dmiatrl2.core.harvester
 
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.rules.ResearchRuleRecord
 import com.siam.dmiatrl2.core.rules.RuleDirection
+import com.siam.dmiatrl2.core.rules.RuleJsonCodec
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import java.io.BufferedReader
@@ -10,7 +12,9 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.math.BigDecimal
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * Pure directional return & MFE/MAE calculator.
@@ -330,86 +334,380 @@ object ResearchListFilters {
 }
 
 /**
- * Restricted trajectory CSV exporter.
- * ML Harvest export was removed in Batch A; Scanner-parity rule performance and
- * trajectory CSV exports will replace this in Batch C.
+ * Scanner-parity CSV exporters matching `PerpRadarScanner`'s `RuleEventRecorder.kt` verbatim:
+ * 1. [AllowedExportType.OUTCOMES_SUMMARY_CSV] — `scanner_outcomes_v2` (**33 columns**)
+ * 2. [AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV] — `scanner_outcome_trajectory_v1` (**140 columns**)
+ * 3. [AllowedExportType.BULK_TRAJECTORIES_CSV] — `scanner_outcome_trajectory_v2` (**147 columns**)
  *
- * Streams directly to an [OutputStream] to keep memory bounded.
+ * Honest blank-cell contract:
+ * - Unavailable columns (`mkt*`, `pendingStage`, `pendingCount`, `exitClassification`,
+ *   `activeCandleOpen`, missing telemetry fields, etc.) ALWAYS emit `""` — never `0`, `0.0`, or `false`.
+ * - Uses period decimal separator (`Locale.US`), plain non-scientific numbers, and RFC-4180 quoting.
  */
-object RestrictedExporter {
+object ScannerParityExporter {
+    const val OUTCOMES_CSV_SCHEMA_VERSION = "scanner_outcomes_v2"
+    const val SINGLE_OUTCOME_CSV_SCHEMA_VERSION = "scanner_outcome_trajectory_v1"
+    const val BULK_TRAJECTORY_CSV_SCHEMA_VERSION = "scanner_outcome_trajectory_v2"
+
+    private const val EVENT_MATCH_TOLERANCE_MS = 2_000L
+
     val allowedTypes: List<AllowedExportType> = listOf(
-        AllowedExportType.TRAJECTORY_EXPORT
+        AllowedExportType.OUTCOMES_SUMMARY_CSV,
+        AllowedExportType.SINGLE_OUTCOME_TRAJECTORY_CSV,
+        AllowedExportType.BULK_TRAJECTORIES_CSV
     )
 
-    val TRAJECTORY_NUM_KEYS: List<String> = listOf(
-        "STRUCT", "TACT", "INV", "CROWD", "TRADE",
-        "OI_DELTA_PCT", "OI_20B_PCT", "SMPE_RATIO", "DELTA_PCT",
-        "EFFORT_RATIO", "VOL_SCALE", "RAW_INTENSITY", "MARK_INDEX_BASIS", "FUNDING_RATE"
+    val OUTCOMES_HEADERS: List<String> = listOf(
+        "id", "ruleId", "ruleName", "tag", "symbol", "timeframe", "triggeredAtMs",
+        "trackOutcomeMinutes", "targetAtMs", "isResolved", "entryPrice", "resolvedPrice",
+        "forwardReturnPct", "struct", "tact", "inv", "crowd", "trade", "oiDeltaPct",
+        "oi20bPct", "effortRatio", "volScale", "change24hPct", "confirmedStage",
+        "oiRegime", "flowRegime", "expectedSide", "directionalReturnPct", "resolvedAtMs",
+        "exportSchemaVersion", "closedDeltaPct", "buySharePct", "sellSharePct"
     )
 
-    val ALL_ENUM_KEYS: List<String> = listOf(
-        "CONFIRMED_STAGE", "BEAR_SUB_STAGE", "OI_REGIME", "OI_20B_REGIME",
-        "FLOW_REGIME", "CONSENSUS", "INTENT", "TRADEABILITY_TIER"
+    private val TRAJ_OUTCOME_PREFIX: List<String> = listOf(
+        "outcomeId", "ruleId", "ruleName", "tag", "symbol", "timeframe", "triggeredAtMs"
     )
 
-    val ALL_BOOL_KEYS: List<String> = com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog.ALL
-        .filter { it.type == com.siam.dmiatrl2.core.rules.FieldValueType.BOOLEAN }
-        .map { it.id }
+    private val TRAJ_OUTCOME_FIELDS_SINGLE: List<String> = listOf(
+        "trackOutcomeMinutes", "targetAtMs", "isResolved", "entryPrice", "resolvedPrice",
+        "forwardReturnPct", "expectedSide", "directionalReturnPct", "resolvedAtMs",
+        "maxFavorableExcursionPct", "maxAdverseExcursionPct", "mfeAtMs", "maeAtMs",
+        "minutesToMfe", "minutesToMae", "minObservedPrice", "maxObservedPrice",
+        "historySource", "matchedEventId", "matchedConditionsSummary"
+    )
 
-    fun exportTrajectoriesCsv(
+    private val TRAJ_OUTCOME_FIELDS_BULK: List<String> = listOf(
+        "trackOutcomeMinutes", "targetAtMs", "isResolved", "outcomeStatus",
+        "entryPrice", "resolvedPrice", "forwardReturnPct", "expectedSide",
+        "directionalReturnPct", "resolvedAtMs", "maxFavorableExcursionPct",
+        "maxAdverseExcursionPct", "mfeAtMs", "maeAtMs", "minutesToMfe", "minutesToMae",
+        "minObservedPrice", "maxObservedPrice", "historySource", "matchedEventId",
+        "requestedPreScans", "actualPreScans", "preCoverageStatus",
+        "requestedPostScans", "actualPostScans", "postCoverageStatus",
+        "matchedConditionsSummary"
+    )
+
+    private val TRAJ_STEP_AND_TELEMETRY_HEADERS: List<String> = listOf(
+        "scanLabel", "scanOffset", "scanPhase", "timestampMs", "stepDeltaSec", "livePrice",
+        "struct", "tact", "inv", "crowd", "trade", "oiDeltaPct", "oi20bPct", "effortRatio",
+        "volScale", "change24hPct", "confirmedStage", "oiRegime", "flowRegime", "bearSubStage",
+        "pendingStage", "pendingCount", "warningFlags",
+        "isChoppy", "isDeadMarket", "isHighIntensity", "isCleanBull", "isCleanBear",
+        "isAPlusLong", "isAPlusShort", "isNearEarlyBull", "isLeveragedStandoff",
+        "smpeRatio", "smpeRegime", "smpeDominance", "longAccountPct", "shortAccountPct",
+        "longCapitalDeltaPct", "shortCapitalDeltaPct", "deltaPct", "priceDeltaPct", "priceDelta20Pct",
+        "oiRegime20", "oiPercentile50", "fundingRatePct", "markIndexBasisPct", "leverageScore",
+        "globalLsRatio", "crowdingSide", "flowEfficiency", "directionalEfficiency", "effSlope",
+        "volSlope", "persistenceCount", "currentRegimeAgeBars", "convictionBullPct",
+        "consensusState", "intentState", "invVsFlowBias", "tradeabilityTier", "totalConfidence",
+        "rawStruct", "rawTact", "flowScore", "rawIntensityYardstick", "latestRawMovePct",
+        "intensityRatio", "quoteVolume24h", "activeCandleOpen", "exitClassification",
+        "preSummaryScanCount", "preSummaryWindowMs", "preSummaryPriceChangePct",
+        "preSummaryStructDelta", "preSummaryTactDelta", "preSummaryInvDelta",
+        "preSummaryCrowdDelta", "preSummaryTradeDelta", "preSummaryOiDeltaAccumPct",
+        "preSummaryVolScaleDelta", "preSummaryStageTransitions", "preSummaryMinTradeability",
+        "preSummaryMaxCrowding", "preSummaryMaxEffortRatio",
+        "mktCapturedAtMs", "mktUniverseSize", "mktDeadMarketCount", "mktChoppyCount",
+        "mktBullStageCount", "mktBearStageCount", "mktRotationStageCount",
+        "mktAPlusLongCount", "mktAPlusShortCount", "mktCleanBullCount", "mktCleanBearCount",
+        "mktSqueezeRiskCount", "mktLongTrapCount", "mktLeveragedStandoffCount",
+        "mktMedianTradeability", "mktMedianCrowding", "mktMedianVolScale", "mktMedianChange24hPct",
+        "mktBtcLivePrice", "mktBtcConfirmedStage", "mktBtcFlowRegime", "mktBtcOiRegime",
+        "mktBtcChange24hPct", "mktBtcFundingRatePct",
+        "ruleSnapshotJson", "exportSchemaVersion", "closedDeltaPct", "buySharePct", "sellSharePct"
+    )
+
+    val SINGLE_OUTCOME_HEADERS: List<String> =
+        TRAJ_OUTCOME_PREFIX + TRAJ_OUTCOME_FIELDS_SINGLE + TRAJ_STEP_AND_TELEMETRY_HEADERS
+
+    val BULK_TRAJECTORIES_HEADERS: List<String> =
+        TRAJ_OUTCOME_PREFIX + TRAJ_OUTCOME_FIELDS_BULK + TRAJ_STEP_AND_TELEMETRY_HEADERS
+
+    /** Formats rule performance summary CSV (**33 columns**, `scanner_outcomes_v2`). */
+    fun exportOutcomesCsv(
+        outcomes: List<TrackedOutcome>,
         events: List<RecordedObservationEvent>,
         output: OutputStream,
-        outcomes: List<TrackedOutcome> = emptyList()
+        rules: List<ResearchRuleRecord> = emptyList()
     ): Int {
+        val ruleById = rules.associateBy { it.id }
         var rows = 0
-        val outcomeByEventId = outcomes.associateBy { it.eventId }
-        val header = listOf(
-            "eventId", "ruleId", "ruleName", "direction", "symbol", "timeframe",
-            "recordingStatus", "provenance", "stepOffset", "role", "timestampMs", "price"
-        ) + TRAJECTORY_NUM_KEYS + ALL_ENUM_KEYS + ALL_BOOL_KEYS + listOf(
-            "outcomeStatus", "rawReturnPct", "directionalReturnPct",
-            "mfePct", "maePct", "minutesToMfe", "minutesToMae",
-            "gapDetected", "coverageNote", "incompleteReason", "missingFields"
-        )
         BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { w ->
-            w.write(header.joinToString(","))
+            w.write(OUTCOMES_HEADERS.joinToString(","))
             w.newLine()
+            for (o in outcomes) {
+                val ev = matchEventForOutcome(o, events)
+                val triggerPt = ev?.points?.firstOrNull { it.role == TrajectoryRole.TRIGGER }
+                    ?: ev?.points?.firstOrNull { it.stepOffset == 0 }
+                    ?: ev?.points?.firstOrNull()
+                val ruleRec = ruleById[o.ruleId]
+                val tag = extractTag(ruleRec, o.ruleName)
+                val horizonMins = resolveHorizonMinutes(o, ev, ruleRec)
+                val isResolved = o.status == OutcomeStatus.RESOLVED
+                val resolvedPrice = if (isResolved) o.exitPrice else null
+                val expectedSide = expectedSideFor(o.direction)
+                val dirReturn = if (o.direction == RuleDirection.NEUTRAL) null else o.directionalReturnPct
+
+                val cells = listOf(
+                    esc(o.outcomeId),
+                    esc(o.ruleId),
+                    esc(o.ruleName ?: ruleRec?.name.orEmpty()),
+                    esc(tag),
+                    esc(o.symbol),
+                    esc(o.timeframe.apiValue),
+                    o.triggeredAtMs.toString(),
+                    horizonMins.toString(),
+                    o.expiresAtMs.toString(),
+                    isResolved.toString(),
+                    fmtNum(o.entryPrice),
+                    fmtNum(resolvedPrice),
+                    fmtFixed4(o.rawReturnPct),
+                    fmtScoreInt(triggerPt, "STRUCT"),
+                    fmtScoreInt(triggerPt, "TACT"),
+                    fmtScoreInt(triggerPt, "INV"),
+                    fmtScoreInt(triggerPt, "CROWD"),
+                    fmtScoreInt(triggerPt, "TRADE"),
+                    fmtFixed4(triggerPt?.numericValues?.get("OI_DELTA_PCT")),
+                    fmtFixed4(triggerPt?.numericValues?.get("OI_20B_PCT")),
+                    fmtFixed4(triggerPt?.numericValues?.get("EFFORT_RATIO")),
+                    fmtFixed4(triggerPt?.numericValues?.get("VOL_SCALE")),
+                    fmtFixed4(triggerPt?.numericValues?.get("CHANGE_24H_PCT")),
+                    esc(triggerPt?.enumValues?.get("CONFIRMED_STAGE").orEmpty()),
+                    esc(triggerPt?.enumValues?.get("OI_REGIME").orEmpty()),
+                    esc(triggerPt?.enumValues?.get("FLOW_REGIME").orEmpty()),
+                    esc(expectedSide),
+                    fmtFixed4(dirReturn),
+                    o.resolvedAtMs?.toString().orEmpty(),
+                    OUTCOMES_CSV_SCHEMA_VERSION,
+                    fmtFixed4(triggerPt?.numericValues?.get("CLOSED_DELTA_PCT")),
+                    fmtFixed4(triggerPt?.numericValues?.get("BUY_SHARE_PCT")),
+                    fmtFixed4(triggerPt?.numericValues?.get("SELL_SHARE_PCT"))
+                )
+                check(cells.size == OUTCOMES_HEADERS.size) { "Expected ${OUTCOMES_HEADERS.size} outcomes cols, got ${cells.size}" }
+                w.write(cells.joinToString(","))
+                w.newLine()
+                rows++
+            }
+            w.flush()
+        }
+        return rows
+    }
+
+    /** Formats a single outcome/event trajectory CSV (**140 columns**, `scanner_outcome_trajectory_v1`). */
+    fun exportSingleOutcomeCsv(
+        outcome: TrackedOutcome?,
+        event: RecordedObservationEvent?,
+        output: OutputStream,
+        rules: List<ResearchRuleRecord> = emptyList()
+    ): Int {
+        if (outcome == null && event == null) {
+            BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { w ->
+                w.write(SINGLE_OUTCOME_HEADERS.joinToString(","))
+                w.newLine()
+                w.flush()
+            }
+            return 0
+        }
+        val ruleById = rules.associateBy { it.id }
+        val effOutcome = outcome ?: synthesizeOutcomeFromEvent(event!!)
+        val ruleRec = ruleById[effOutcome.ruleId]
+        val ruleSnapshotJson = ruleRec?.let { RuleJsonCodec.encodeCompact(it.rule) }.orEmpty()
+        val steps = buildOrderedSteps(event, effOutcome)
+        val preSummary = computePreSummary(steps)
+        val (minPrice, maxPrice) = observedPriceBounds(steps, effOutcome)
+        val historySource = if (event != null && event.points.isNotEmpty()) "RECORDED_EVENT" else "TRIGGER_ONLY_FALLBACK"
+        val tag = extractTag(ruleRec, effOutcome.ruleName)
+        val horizonMins = resolveHorizonMinutes(effOutcome, event, ruleRec)
+        val isResolved = effOutcome.status == OutcomeStatus.RESOLVED
+        val resolvedPrice = if (isResolved) effOutcome.exitPrice else null
+        val expectedSide = expectedSideFor(effOutcome.direction)
+        val dirReturn = if (effOutcome.direction == RuleDirection.NEUTRAL) null else effOutcome.directionalReturnPct
+        val matchedConds = event?.matchedConditions?.joinToString(" | ").orEmpty()
+
+        var rows = 0
+        BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { w ->
+            w.write(SINGLE_OUTCOME_HEADERS.joinToString(","))
+            w.newLine()
+            for (idx in steps.indices) {
+                val pt = steps[idx]
+                val stepDeltaSec: Double? = if (idx == 0) null else {
+                    ((pt.timestampMs - steps[idx - 1].timestampMs).coerceAtLeast(0L)) / 1000.0
+                }
+                val prefix = listOf(
+                    esc(effOutcome.outcomeId),
+                    esc(effOutcome.ruleId),
+                    esc(effOutcome.ruleName ?: ruleRec?.name.orEmpty()),
+                    esc(tag),
+                    esc(effOutcome.symbol),
+                    esc(effOutcome.timeframe.apiValue),
+                    effOutcome.triggeredAtMs.toString()
+                )
+                val mid = listOf(
+                    horizonMins.toString(),
+                    effOutcome.expiresAtMs.toString(),
+                    isResolved.toString(),
+                    fmtNum(effOutcome.entryPrice),
+                    fmtNum(resolvedPrice),
+                    fmtFixed4(effOutcome.rawReturnPct),
+                    esc(expectedSide),
+                    fmtFixed4(dirReturn),
+                    effOutcome.resolvedAtMs?.toString().orEmpty(),
+                    fmtFixed4(effOutcome.mfePct),
+                    fmtFixed4(effOutcome.maePct),
+                    effOutcome.mfeAtMs?.toString().orEmpty(),
+                    effOutcome.maeAtMs?.toString().orEmpty(),
+                    fmtFixed4(effOutcome.minutesToMfe),
+                    fmtFixed4(effOutcome.minutesToMae),
+                    fmtNum(minPrice),
+                    fmtNum(maxPrice),
+                    historySource,
+                    esc(event?.eventId.orEmpty()),
+                    esc(matchedConds)
+                )
+                val tail = buildStepTelemetryAndTailCells(
+                    pt = pt,
+                    stepDeltaSec = stepDeltaSec,
+                    preSummary = preSummary,
+                    ruleSnapshotJson = ruleSnapshotJson,
+                    schemaVersion = SINGLE_OUTCOME_CSV_SCHEMA_VERSION,
+                    includeTail = true
+                )
+                val cells = prefix + mid + tail
+                check(cells.size == SINGLE_OUTCOME_HEADERS.size) { "Expected ${SINGLE_OUTCOME_HEADERS.size} single cols, got ${cells.size}" }
+                w.write(cells.joinToString(","))
+                w.newLine()
+                rows++
+            }
+            w.flush()
+        }
+        return rows
+    }
+
+    /** Streaming bulk trajectories CSV (**147 columns**, `scanner_outcome_trajectory_v2`). */
+    fun writeBulkTrajectoriesCsv(
+        outcomes: List<TrackedOutcome>,
+        events: List<RecordedObservationEvent>,
+        output: OutputStream,
+        rules: List<ResearchRuleRecord> = emptyList()
+    ): Int {
+        val ruleById = rules.associateBy { it.id }
+        val ruleJsonCache = HashMap<String, String>()
+        val usedEventIds = HashSet<String>()
+        var rows = 0
+
+        BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8), 64 * 1024).use { w ->
+            w.write(BULK_TRAJECTORIES_HEADERS.joinToString(","))
+            w.newLine()
+
+            val items = ArrayList<Pair<TrackedOutcome, RecordedObservationEvent?>>(outcomes.size + events.size)
+            for (o in outcomes) {
+                val ev = matchEventForOutcome(o, events)
+                if (ev != null) usedEventIds.add(ev.eventId)
+                items.add(o to ev)
+            }
+            // Include any recorded events without a linked outcome row
             for (ev in events) {
-                val out = outcomeByEventId[ev.eventId]
-                for (pt in ev.points.sortedBy { it.stepOffset }) {
-                    val base = listOf(
-                        esc(ev.eventId),
-                        esc(ev.ruleId.orEmpty()),
-                        esc(ev.ruleName.orEmpty()),
-                        esc(ev.direction?.name.orEmpty()),
-                        esc(ev.symbol),
-                        esc(ev.timeframe.apiValue),
-                        esc(ev.recordingStatus.name),
-                        esc(pt.provenance.name),
-                        pt.stepOffset.toString(),
-                        pt.role.name,
-                        pt.timestampMs.toString(),
-                        pt.price?.takeIf { it.isFinite() }?.toString().orEmpty()
-                    )
-                    val nums = TRAJECTORY_NUM_KEYS.map { k ->
-                        pt.numericValues[k]?.takeIf { it.isFinite() }?.toString().orEmpty()
+                if (ev.eventId !in usedEventIds) {
+                    items.add(synthesizeOutcomeFromEvent(ev) to ev)
+                }
+            }
+
+            for ((o, ev) in items) {
+                val ruleRec = ruleById[o.ruleId]
+                val ruleSnapshotJson = ruleRec?.let { rec ->
+                    ruleJsonCache.getOrPut(rec.id) { RuleJsonCodec.encodeCompact(rec.rule) }
+                }.orEmpty()
+                val steps = buildOrderedSteps(ev, o)
+                val preSummary = computePreSummary(steps)
+                val (minPrice, maxPrice) = observedPriceBounds(steps, o)
+                val historySource = if (ev != null && ev.points.isNotEmpty()) "RECORDED_EVENT" else "TRIGGER_ONLY_FALLBACK"
+                val tag = extractTag(ruleRec, o.ruleName)
+                val horizonMins = resolveHorizonMinutes(o, ev, ruleRec)
+                val isResolved = o.status == OutcomeStatus.RESOLVED
+                val resolvedPrice = if (isResolved) o.exitPrice else null
+                val expectedSide = expectedSideFor(o.direction)
+                val dirReturn = if (o.direction == RuleDirection.NEUTRAL) null else o.directionalReturnPct
+                val matchedConds = ev?.matchedConditions?.joinToString(" | ").orEmpty()
+
+                val reqPre: Int? = ev?.targetPrePoints
+                val actPre = steps.count { it.role == TrajectoryRole.PRE }
+                val preCov = when {
+                    reqPre == null -> "UNKNOWN_LEGACY"
+                    reqPre == 0 && actPre == 0 -> "INTENTIONALLY_OMITTED"
+                    actPre >= reqPre -> "COMPLETE"
+                    else -> "PARTIAL"
+                }
+                val reqPost: Int? = ev?.targetPostPoints
+                val actPost = steps.count { it.role == TrajectoryRole.POST }
+                val postCov = when {
+                    reqPost == null -> "UNKNOWN_LEGACY"
+                    reqPost == 0 && actPost == 0 -> "INTENTIONALLY_OMITTED"
+                    !isResolved -> "INCOMPLETE_PENDING"
+                    actPost >= reqPost -> "COMPLETE"
+                    else -> "PARTIAL_MISSED_SCANS"
+                }
+
+                for (idx in steps.indices) {
+                    val pt = steps[idx]
+                    val isTrigger = pt.role == TrajectoryRole.TRIGGER
+                    val stepDeltaSec: Double? = if (idx == 0) null else {
+                        ((pt.timestampMs - steps[idx - 1].timestampMs).coerceAtLeast(0L)) / 1000.0
                     }
-                    val enums = ALL_ENUM_KEYS.map { k -> esc(pt.enumValues[k].orEmpty()) }
-                    val bools = ALL_BOOL_KEYS.map { k -> pt.booleanValues[k]?.toString().orEmpty() }
-                    val outCols = listOf(
-                        esc(out?.status?.name.orEmpty()),
-                        out?.rawReturnPct?.takeIf { it.isFinite() }?.toString().orEmpty(),
-                        out?.directionalReturnPct?.takeIf { it.isFinite() }?.toString().orEmpty(),
-                        out?.mfePct?.takeIf { it.isFinite() }?.toString().orEmpty(),
-                        out?.maePct?.takeIf { it.isFinite() }?.toString().orEmpty(),
-                        out?.minutesToMfe?.takeIf { it.isFinite() }?.toString().orEmpty(),
-                        out?.minutesToMae?.takeIf { it.isFinite() }?.toString().orEmpty(),
-                        out?.gapDetected?.toString().orEmpty(),
-                        esc(out?.coverageNote.orEmpty()),
-                        esc(out?.incompleteReason.orEmpty()),
-                        esc(pt.missingFields.joinToString(";"))
+                    val prefix = listOf(
+                        esc(o.outcomeId),
+                        esc(o.ruleId),
+                        esc(o.ruleName ?: ruleRec?.name.orEmpty()),
+                        esc(tag),
+                        esc(o.symbol),
+                        esc(o.timeframe.apiValue),
+                        o.triggeredAtMs.toString()
                     )
-                    w.write((base + nums + enums + bools + outCols).joinToString(","))
+                    val mid = if (isTrigger) {
+                        listOf(
+                            horizonMins.toString(),
+                            o.expiresAtMs.toString(),
+                            isResolved.toString(),
+                            o.status.name,
+                            fmtNum(o.entryPrice),
+                            fmtNum(resolvedPrice),
+                            fmtFixed4(o.rawReturnPct),
+                            esc(expectedSide),
+                            fmtFixed4(dirReturn),
+                            o.resolvedAtMs?.toString().orEmpty(),
+                            fmtFixed4(o.mfePct),
+                            fmtFixed4(o.maePct),
+                            o.mfeAtMs?.toString().orEmpty(),
+                            o.maeAtMs?.toString().orEmpty(),
+                            fmtFixed4(o.minutesToMfe),
+                            fmtFixed4(o.minutesToMae),
+                            fmtNum(minPrice),
+                            fmtNum(maxPrice),
+                            historySource,
+                            esc(ev?.eventId.orEmpty()),
+                            reqPre?.toString().orEmpty(),
+                            actPre.toString(),
+                            preCov,
+                            reqPost?.toString().orEmpty(),
+                            actPost.toString(),
+                            postCov,
+                            esc(matchedConds)
+                        )
+                    } else {
+                        List(TRAJ_OUTCOME_FIELDS_BULK.size) { "" }
+                    }
+                    val tail = buildStepTelemetryAndTailCells(
+                        pt = pt,
+                        stepDeltaSec = stepDeltaSec,
+                        preSummary = preSummary,
+                        ruleSnapshotJson = ruleSnapshotJson,
+                        schemaVersion = BULK_TRAJECTORY_CSV_SCHEMA_VERSION,
+                        includeTail = isTrigger
+                    )
+                    val cells = prefix + mid + tail
+                    check(cells.size == BULK_TRAJECTORIES_HEADERS.size) { "Expected ${BULK_TRAJECTORIES_HEADERS.size} bulk cols, got ${cells.size}" }
+                    w.write(cells.joinToString(","))
                     w.newLine()
                     rows++
                 }
@@ -418,6 +716,306 @@ object RestrictedExporter {
         }
         return rows
     }
+
+    private data class PreSummary(
+        val scanCount: Int,
+        val windowMs: Long,
+        val priceChangePct: Double?,
+        val structDelta: Int?,
+        val tactDelta: Int?,
+        val invDelta: Int?,
+        val crowdDelta: Int?,
+        val tradeDelta: Int?,
+        val oiDeltaAccumPct: Double?,
+        val volScaleDelta: Double?,
+        val stageTransitions: Int?,
+        val minTradeability: Int?,
+        val maxCrowding: Int?,
+        val maxEffortRatio: Double?
+    )
+
+    private fun buildStepTelemetryAndTailCells(
+        pt: TrajectoryPoint,
+        stepDeltaSec: Double?,
+        preSummary: PreSummary?,
+        ruleSnapshotJson: String,
+        schemaVersion: String,
+        includeTail: Boolean
+    ): List<String> {
+        val scanLabel = when {
+            pt.stepOffset == 0 -> "t0"
+            pt.stepOffset > 0 -> "t+${pt.stepOffset}"
+            else -> "t${pt.stepOffset}"
+        }
+        val num = pt.numericValues
+        val en = pt.enumValues
+        val bo = pt.booleanValues
+        val leveragedStandoff = bo["IS_LEVERAGED_STANDOFF"] ?: bo["LEVERAGED_STANDOFF"]
+
+        val stepAndTelemetry = listOf(
+            scanLabel,
+            pt.stepOffset.toString(),
+            pt.role.name,
+            pt.timestampMs.toString(),
+            fmtNum(stepDeltaSec),
+            fmtNum(pt.price ?: num["LIVE_PRICE"]),
+            fmtScoreInt(pt, "STRUCT"),
+            fmtScoreInt(pt, "TACT"),
+            fmtScoreInt(pt, "INV"),
+            fmtScoreInt(pt, "CROWD"),
+            fmtScoreInt(pt, "TRADE"),
+            fmtFixed4(num["OI_DELTA_PCT"]),
+            fmtFixed4(num["OI_20B_PCT"]),
+            fmtFixed4(num["EFFORT_RATIO"]),
+            fmtFixed4(num["VOL_SCALE"]),
+            fmtFixed4(num["CHANGE_24H_PCT"]),
+            esc(en["CONFIRMED_STAGE"].orEmpty()),
+            esc(en["OI_REGIME"].orEmpty()),
+            esc(en["FLOW_REGIME"].orEmpty()),
+            esc(en["BEAR_SUB_STAGE"].orEmpty()),
+            "", // pendingStage (unavailable)
+            "", // pendingCount (unavailable)
+            "", // warningFlags (unavailable)
+            fmtBool(bo["IS_CHOPPY"]),
+            fmtBool(bo["IS_DEAD_MARKET"]),
+            "", // isHighIntensity (unavailable)
+            fmtBool(bo["IS_CLEAN_BULL"]),
+            fmtBool(bo["IS_CLEAN_BEAR"]),
+            fmtBool(bo["IS_A_PLUS_LONG"]),
+            fmtBool(bo["IS_A_PLUS_SHORT"]),
+            fmtBool(bo["IS_NEAR_EARLY_BULL"]),
+            fmtBool(leveragedStandoff),
+            fmtFixed4(num["SMPE_RATIO"]),
+            "", // smpeRegime
+            "", // smpeDominance
+            "", // longAccountPct
+            "", // shortAccountPct
+            "", // longCapitalDeltaPct
+            "", // shortCapitalDeltaPct
+            fmtFixed4(num["DELTA_PCT"]),
+            "", // priceDeltaPct
+            "", // priceDelta20Pct
+            esc(en["OI_20B_REGIME"].orEmpty()),
+            "", // oiPercentile50
+            fmtFixed4(num["FUNDING_RATE"]),
+            fmtFixed4(num["MARK_INDEX_BASIS"]),
+            "", // leverageScore
+            "", // globalLsRatio
+            "", // crowdingSide
+            "", // flowEfficiency
+            "", // directionalEfficiency
+            "", // effSlope
+            "", // volSlope
+            "", // persistenceCount
+            "", // currentRegimeAgeBars
+            "", // convictionBullPct
+            esc(en["CONSENSUS"].orEmpty()),
+            esc(en["INTENT"].orEmpty()),
+            "", // invVsFlowBias
+            esc(en["TRADEABILITY_TIER"].orEmpty()),
+            "", // totalConfidence
+            "", // rawStruct
+            "", // rawTact
+            "", // flowScore
+            fmtFixed4(num["RAW_INTENSITY"]),
+            fmtFixed4(num["LATEST_MOVE_PCT"]),
+            "", // intensityRatio
+            fmtNum(num["QUOTE_VOL_24H"]),
+            "", // activeCandleOpen
+            ""  // exitClassification
+        )
+
+        val preCols = if (includeTail && preSummary != null) {
+            listOf(
+                preSummary.scanCount.toString(),
+                preSummary.windowMs.toString(),
+                fmtFixed4(preSummary.priceChangePct),
+                preSummary.structDelta?.toString().orEmpty(),
+                preSummary.tactDelta?.toString().orEmpty(),
+                preSummary.invDelta?.toString().orEmpty(),
+                preSummary.crowdDelta?.toString().orEmpty(),
+                preSummary.tradeDelta?.toString().orEmpty(),
+                fmtFixed4(preSummary.oiDeltaAccumPct),
+                fmtFixed4(preSummary.volScaleDelta),
+                preSummary.stageTransitions?.toString().orEmpty(),
+                preSummary.minTradeability?.toString().orEmpty(),
+                preSummary.maxCrowding?.toString().orEmpty(),
+                fmtFixed4(preSummary.maxEffortRatio)
+            )
+        } else {
+            List(14) { "" }
+        }
+
+        // 24 mkt* market-breadth columns — honestly blank (never fabricated 0/0.0/false)
+        val mktCols = List(24) { "" }
+
+        val endCols = listOf(
+            if (includeTail) esc(ruleSnapshotJson) else "",
+            schemaVersion,
+            fmtFixed4(num["CLOSED_DELTA_PCT"]),
+            fmtFixed4(num["BUY_SHARE_PCT"]),
+            fmtFixed4(num["SELL_SHARE_PCT"])
+        )
+
+        return stepAndTelemetry + preCols + mktCols + endCols
+    }
+
+    private fun computePreSummary(orderedSteps: List<TrajectoryPoint>): PreSummary? {
+        val pre = orderedSteps.filter { it.role == TrajectoryRole.PRE }
+        if (pre.isEmpty()) return null
+        val trigger = orderedSteps.firstOrNull { it.role == TrajectoryRole.TRIGGER }
+        val window = if (trigger != null) pre + trigger else pre
+        val first = window.first()
+        val last = window.last()
+
+        val pStart = first.price ?: first.numericValues["LIVE_PRICE"]
+        val pEnd = last.price ?: last.numericValues["LIVE_PRICE"]
+        val priceChg = if (pStart != null && pEnd != null && pStart.isFinite() && pEnd.isFinite() && pStart > 0.0) {
+            ((pEnd - pStart) / pStart) * 100.0
+        } else null
+
+        fun intDelta(key: String): Int? {
+            val a = first.numericValues[key]?.takeIf { it.isFinite() } ?: return null
+            val b = last.numericValues[key]?.takeIf { it.isFinite() } ?: return null
+            return Math.round(b).toInt() - Math.round(a).toInt()
+        }
+
+        val oiSamples = pre.mapNotNull { it.numericValues["OI_DELTA_PCT"]?.takeIf { d -> d.isFinite() } }
+        val volA = first.numericValues["VOL_SCALE"]?.takeIf { it.isFinite() }
+        val volB = last.numericValues["VOL_SCALE"]?.takeIf { it.isFinite() }
+        val stages = window.mapNotNull { it.enumValues["CONFIRMED_STAGE"]?.takeIf(String::isNotBlank) }
+        val stageTransitions = if (stages.size >= 2) {
+            stages.zipWithNext().count { (a, b) -> !a.equals(b, ignoreCase = true) }
+        } else null
+        val tradeVals = window.mapNotNull { it.numericValues["TRADE"]?.takeIf { d -> d.isFinite() }?.let { Math.round(it).toInt() } }
+        val crowdVals = window.mapNotNull { it.numericValues["CROWD"]?.takeIf { d -> d.isFinite() }?.let { Math.round(it).toInt() } }
+        val effVals = window.mapNotNull { it.numericValues["EFFORT_RATIO"]?.takeIf { d -> d.isFinite() } }
+
+        return PreSummary(
+            scanCount = pre.size,
+            windowMs = (last.timestampMs - first.timestampMs).coerceAtLeast(0L),
+            priceChangePct = priceChg,
+            structDelta = intDelta("STRUCT"),
+            tactDelta = intDelta("TACT"),
+            invDelta = intDelta("INV"),
+            crowdDelta = intDelta("CROWD"),
+            tradeDelta = intDelta("TRADE"),
+            oiDeltaAccumPct = if (oiSamples.isNotEmpty()) oiSamples.sum() else null,
+            volScaleDelta = if (volA != null && volB != null) volB - volA else null,
+            stageTransitions = stageTransitions,
+            minTradeability = tradeVals.minOrNull(),
+            maxCrowding = crowdVals.maxOrNull(),
+            maxEffortRatio = effVals.maxOrNull()
+        )
+    }
+
+    private fun buildOrderedSteps(event: RecordedObservationEvent?, outcome: TrackedOutcome): List<TrajectoryPoint> {
+        val pts = event?.points?.sortedBy { it.stepOffset }.orEmpty()
+        if (pts.isNotEmpty()) return pts
+        return listOf(
+            TrajectoryPoint(
+                stepOffset = 0,
+                role = TrajectoryRole.TRIGGER,
+                timestampMs = outcome.triggeredAtMs,
+                barOpenTimeMs = outcome.triggeredAtMs,
+                isClosed = true,
+                price = outcome.entryPrice.takeIf { it.isFinite() && it > 0.0 },
+                provenance = event?.provenance ?: ObservationProvenance.DMIATRL2_LOCAL_ENGINE,
+                availability = event?.availability ?: TelemetryAvailability.PARTIAL,
+                missingFields = outcome.missingFields
+            )
+        )
+    }
+
+    private fun observedPriceBounds(steps: List<TrajectoryPoint>, outcome: TrackedOutcome): Pair<Double?, Double?> {
+        val prices = ArrayList<Double>()
+        if (outcome.entryPrice.isFinite() && outcome.entryPrice > 0.0) prices.add(outcome.entryPrice)
+        if (outcome.currentPrice.isFinite() && outcome.currentPrice > 0.0) prices.add(outcome.currentPrice)
+        outcome.exitPrice?.takeIf { it.isFinite() && it > 0.0 }?.let(prices::add)
+        steps.forEach { pt ->
+            val p = pt.price ?: pt.numericValues["LIVE_PRICE"]
+            if (p != null && p.isFinite() && p > 0.0) prices.add(p)
+        }
+        return if (prices.isEmpty()) null to null else prices.minOrNull() to prices.maxOrNull()
+    }
+
+    private fun matchEventForOutcome(
+        outcome: TrackedOutcome,
+        events: List<RecordedObservationEvent>
+    ): RecordedObservationEvent? {
+        if (events.isEmpty()) return null
+        return events.firstOrNull { it.eventId == outcome.eventId }
+            ?: events.firstOrNull { it.eventId == "traj-${outcome.outcomeId}" }
+            ?: events.firstOrNull {
+                it.symbol.equals(outcome.symbol, ignoreCase = true) &&
+                    it.timeframe == outcome.timeframe &&
+                    outcome.triggeredAtMs > 0L &&
+                    abs(it.triggerTimestampMs - outcome.triggeredAtMs) <= EVENT_MATCH_TOLERANCE_MS
+            }
+    }
+
+    private fun synthesizeOutcomeFromEvent(ev: RecordedObservationEvent): TrackedOutcome {
+        val trigger = ev.points.firstOrNull { it.role == TrajectoryRole.TRIGGER } ?: ev.points.firstOrNull()
+        val entry = trigger?.price ?: trigger?.numericValues?.get("LIVE_PRICE") ?: Double.NaN
+        val horizonMins = ev.outcomeHorizonMinutes.takeIf { it > 0 } ?: 60
+        return TrackedOutcome(
+            outcomeId = "out-${ev.eventId}",
+            eventId = ev.eventId,
+            ruleId = ev.ruleId.orEmpty(),
+            ruleRevision = ev.ruleRevision ?: 1,
+            ruleName = ev.ruleName,
+            direction = ev.direction ?: RuleDirection.NEUTRAL,
+            symbol = ev.symbol,
+            timeframe = ev.timeframe,
+            status = OutcomeStatus.PENDING,
+            triggeredAtMs = ev.triggerTimestampMs,
+            expiresAtMs = ev.triggerTimestampMs + horizonMins * 60_000L,
+            entryPrice = if (entry.isFinite() && entry > 0.0) entry else Double.NaN,
+            currentPrice = if (entry.isFinite() && entry > 0.0) entry else Double.NaN,
+            missingFields = ev.missingFields
+        )
+    }
+
+    private fun extractTag(rule: ResearchRuleRecord?, fallbackName: String?): String =
+        rule?.rule?.actions?.filterIsInstance<com.siam.dmiatrl2.core.rules.TagEventAction>()?.firstOrNull()?.tag
+            ?: rule?.rule?.actions?.filterIsInstance<com.siam.dmiatrl2.core.rules.RecordEventAction>()?.firstOrNull()?.tag
+            ?: (rule?.name ?: fallbackName).orEmpty()
+
+    private fun resolveHorizonMinutes(
+        outcome: TrackedOutcome,
+        event: RecordedObservationEvent?,
+        rule: ResearchRuleRecord?
+    ): Int {
+        if (outcome.expiresAtMs > outcome.triggeredAtMs && outcome.triggeredAtMs > 0L) {
+            return ((outcome.expiresAtMs - outcome.triggeredAtMs) / 60_000L).toInt().coerceAtLeast(1)
+        }
+        return event?.outcomeHorizonMinutes?.takeIf { it > 0 }
+            ?: rule?.trackOutcomeMinutes?.takeIf { it > 0 }
+            ?: 60
+    }
+
+    private fun expectedSideFor(direction: RuleDirection): String = when (direction) {
+        RuleDirection.BULLISH -> "LONG"
+        RuleDirection.BEARISH -> "SHORT"
+        RuleDirection.NEUTRAL -> ""
+    }
+
+    private fun fmtScoreInt(pt: TrajectoryPoint?, key: String): String {
+        val v = pt?.numericValues?.get(key)?.takeIf { it.isFinite() } ?: return ""
+        return Math.round(v).toInt().toString()
+    }
+
+    private fun fmtFixed4(v: Double?): String {
+        if (v == null || !v.isFinite()) return ""
+        return String.format(Locale.US, "%.4f", v)
+    }
+
+    private fun fmtNum(v: Double?): String {
+        if (v == null || !v.isFinite()) return ""
+        return BigDecimal.valueOf(v).stripTrailingZeros().toPlainString()
+    }
+
+    private fun fmtBool(v: Boolean?): String = v?.toString().orEmpty()
 
     private fun esc(s: String): String {
         if (s.indexOfAny(charArrayOf(',', '"', '\r', '\n')) < 0) return s

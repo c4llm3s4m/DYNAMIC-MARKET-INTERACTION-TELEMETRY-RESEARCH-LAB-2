@@ -54,7 +54,17 @@ object RuleJsonCodec {
         prettyPrint = true
     }
 
+    private val compactJson: Json = Json {
+        classDiscriminator = "type"
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = false
+    }
+
     fun encode(rule: TelemetryRule): String = json.encodeToString(TelemetryRule.serializer(), rule)
+
+    /** Single-line JSON matching PerpRadarScanner's `RuleJson.json.encodeToString(rule)` for CSV embedding. */
+    fun encodeCompact(rule: TelemetryRule): String = compactJson.encodeToString(TelemetryRule.serializer(), rule)
 
     fun decode(raw: String): Result<TelemetryRule> = runCatching {
         val root = json.parseToJsonElement(raw)

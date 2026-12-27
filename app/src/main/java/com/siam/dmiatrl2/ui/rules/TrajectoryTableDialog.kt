@@ -25,6 +25,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -66,6 +67,7 @@ private val WarnAmber = Color(0xFFF59E0B)
 fun TrajectoryTableDialog(
     event: RecordedObservationEvent,
     onCreateRuleFromRow: (TrajectoryPoint) -> Unit,
+    onExportSingleCsv: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val ordered = remember(event.points) { event.points.sortedBy { it.stepOffset } }
@@ -107,6 +109,14 @@ fun TrajectoryTableDialog(
                             "Match: ${event.matchMode ?: "EXACT"}$pctStr · pass ${event.matchedConditions.size} · fail ${event.failedConditions.size} · miss ${event.missingConditionFields.size}",
                             color = AccentCyan, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace
                         )
+                    }
+                    if (onExportSingleCsv != null) {
+                        OutlinedButton(
+                            onClick = onExportSingleCsv,
+                            modifier = Modifier.padding(top = 6.dp)
+                        ) {
+                            Text("Export Single CSV", fontSize = 10.sp, color = AccentCyan)
+                        }
                     }
                 }
                 IconButton(onClick = onDismiss) {
