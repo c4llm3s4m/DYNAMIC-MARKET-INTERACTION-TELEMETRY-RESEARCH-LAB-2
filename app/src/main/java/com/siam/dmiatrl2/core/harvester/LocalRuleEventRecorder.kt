@@ -17,16 +17,21 @@ data class RecorderStepResult(
     val updatedOutcomes: List<TrackedOutcome> = emptyList(),
     val newlyTriggeredCount: Int = 0,
     val cooldownSuppressedCount: Int = 0,
-    val conflictsSkippedCount: Int = 0
+    val conflictsSkippedCount: Int = 0,
+    val alreadyEvaluatedCount: Int = 0,
+    val missingLookbackCount: Int = 0,
+    val sessionCapSkippedCount: Int = 0
 )
 
 /**
  * Pure-Kotlin local rule event recorder & trajectory/outcome lifecycle manager.
  *
  * - Maintains bounded rolling pre-trigger buffers per `(symbol, timeframe)`.
- * - Evaluates enabled [ResearchRule]s strictly on newly closed bar timestamps (no duplicate
- *   triggers on repeated polls of the same bar, and restart-safe via persisted `lastEvaluatedBarClose`
- *   + `knownEventIds`).
+ * - Uses `lastEvaluatedBarClose[symbol|tf]` strictly to ingest each closed bar once into
+ *   [SnapshotLookbackBuffer] and decrement `cooldownRemaining`.
+ * - Tracks rule evaluation separately via `lastRuleBarClose[symbol|tf|ruleId|rev]` so enabling
+ *   or editing a rule evaluates the current closed bar immediately without waiting for the next
+ *   candle close or duplicating triggers for the same revision.
  * - Enforces per-`(symbol, timeframe, ruleId)` `cooldownScans` and persists effective recording
  *   configuration (`targetPrePoints`, `targetPostPoints`, `samplingIntervalMs`, `outcomeHorizonMinutes`)
  *   on every newly created event so later default edits never alter existing trajectories.
@@ -39,6 +44,12 @@ class LocalRuleEventRecorder(
 ) {
     private data class MarketKey(val symbol: String, val timeframe: String)
     private data class RuleKey(val symbol: String, val timeframe: String, val ruleId: String)
+    private data class RuleRevisionKey(
+        val symbol: String,
+        val timeframe: String,
+        val ruleId: String,
+        val revision: Int
+    )
 
     private class ActiveTrajectory(
         var event: RecordedObservationEvent,
@@ -58,6 +69,10 @@ class LocalRuleEventRecorder(
     private val preBuffers = HashMap<MarketKey, ArrayDeque<TrajectoryPoint>>()
     private val lookbackBuffer = SnapshotLookbackBuffer()
     private val lastEvaluatedBarClose = HashMap<MarketKey, Long>()
+    private val lastRuleBarClose = object : LinkedHashMap<RuleRevisionKey, Long>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<RuleRevisionKey, Long>?): Boolean =
+            size > MAX_RULE_WATERMARKS
+    }
     private val cooldownRemaining = HashMap<RuleKey, Int>()
     private val knownEventIds = HashSet<String>()
     private val activeTrajectories = LinkedHashMap<String, ActiveTrajectory>()
@@ -86,17 +101,43 @@ class LocalRuleEventRecorder(
     fun exportLastEvaluatedBarClose(): Map<String, Long> =
         lastEvaluatedBarClose.entries.associate { (k, v) -> "${k.symbol}|${k.timeframe}" to v }
 
+    /** Exports persisted per-rule/revision bar-close watermarks keyed `"SYMBOL|tf|ruleId|rev"`. */
+    @Synchronized
+    fun exportLastRuleBarClose(): Map<String, Long> =
+        lastRuleBarClose.entries.associate { (k, v) -> "${k.symbol}|${k.timeframe}|${k.ruleId}|${k.revision}" to v }
+
     /** Exports persisted cooldown counters keyed `"SYMBOL|tf|ruleId"`. */
     @Synchronized
     fun exportCooldownRemaining(): Map<String, Int> =
         cooldownRemaining.entries.associate { (k, v) -> "${k.symbol}|${k.timeframe}|${k.ruleId}" to v }
+
+    /**
+     * Hydrates the in-memory [SnapshotLookbackBuffer] from persisted chronological closed bars
+     * on startup without touching watermarks, cooldowns, or triggering rules.
+     */
+    @Synchronized
+    fun hydrateLookbackBuffer(snapshots: List<TelemetrySnapshot>): Int {
+        val ordered = snapshots
+            .filter { it.barCloseTimeMs > 0L }
+            .sortedWith(compareBy<TelemetrySnapshot>({ it.barCloseTimeMs }, { it.capturedAtMs }))
+        for (snap in ordered) {
+            lookbackBuffer.recordAndWindow(snap)
+        }
+        return ordered.size
+    }
+
+    /** Returns the current hydrated lookback window size for `(symbol, timeframe)`. */
+    @Synchronized
+    fun lookbackWindowSize(symbol: String, timeframe: String): Int =
+        lookbackBuffer.windowFor(symbol, timeframe).size
 
     /** Restores persisted watermarks, cooldowns, and known event IDs on app startup. */
     @Synchronized
     fun restoreState(
         barCloseByKey: Map<String, Long>,
         cooldownByKey: Map<String, Int>,
-        existingEventIds: Collection<String>
+        existingEventIds: Collection<String>,
+        ruleBarCloseByKey: Map<String, Long> = emptyMap()
     ) {
         for ((raw, ts) in barCloseByKey) {
             val parts = raw.split('|')
@@ -104,6 +145,18 @@ class LocalRuleEventRecorder(
                 val key = MarketKey(parts[0].uppercase(Locale.US), parts[1].lowercase(Locale.US))
                 val prev = lastEvaluatedBarClose[key] ?: 0L
                 if (ts > prev) lastEvaluatedBarClose[key] = ts
+            }
+        }
+        for ((raw, ts) in ruleBarCloseByKey) {
+            if (ts <= 0L) continue
+            val parts = raw.split('|')
+            if (parts.size >= 4) {
+                val rev = parts.last().toIntOrNull() ?: continue
+                val ruleId = parts.subList(2, parts.size - 1).joinToString("|")
+                if (ruleId.isEmpty()) continue
+                val key = RuleRevisionKey(parts[0].uppercase(Locale.US), parts[1].lowercase(Locale.US), ruleId, rev)
+                val prev = lastRuleBarClose[key] ?: 0L
+                if (ts > prev) lastRuleBarClose[key] = ts
             }
         }
         for ((raw, rem) in cooldownByKey) {
@@ -209,6 +262,9 @@ class LocalRuleEventRecorder(
         var newlyTriggered = 0
         var suppressed = 0
         var conflictsSkipped = 0
+        var alreadyEvaluated = 0
+        var missingLookback = 0
+        var sessionCapSkipped = 0
 
         // 1. Advance existing COLLECTING trajectories for this (symbol, timeframe)
         val finishedTrajIds = ArrayList<String>()
@@ -314,21 +370,27 @@ class LocalRuleEventRecorder(
         }
         for (id in resolvedOutcomeIds) activeOutcomes.remove(id)
 
-        // 3. Evaluate enabled rules strictly on newly closed bars
+        // 3. Ingest closed bar once into lookback buffer & decrement cooldowns per closed (symbol, tf) bar,
+        //    then evaluate each enabled rule revision against its own per-rule/revision watermark.
         val priorBuffer = preBuffers.getOrPut(marketKey) { ArrayDeque() }
         val effectiveCfg = config
-        if (isNewClosedBar) {
-            lastEvaluatedBarClose[marketKey] = snapshot.barCloseTimeMs
-            val historyWindow = lookbackBuffer.recordAndWindow(snapshot)
-            val cdIter = cooldownRemaining.entries.iterator()
-            while (cdIter.hasNext()) {
-                val entry = cdIter.next()
-                if (entry.key.symbol == sym && entry.key.timeframe == tfNorm) {
-                    val nextVal = entry.value - 1
-                    if (nextVal <= 0) cdIter.remove() else entry.setValue(nextVal)
+        if (snapshot.barCloseTimeMs > 0L) {
+            val historyWindow = if (isNewClosedBar) {
+                lastEvaluatedBarClose[marketKey] = snapshot.barCloseTimeMs
+                val cdIter = cooldownRemaining.entries.iterator()
+                while (cdIter.hasNext()) {
+                    val entry = cdIter.next()
+                    if (entry.key.symbol == sym && entry.key.timeframe == tfNorm) {
+                        val nextVal = entry.value - 1
+                        if (nextVal <= 0) cdIter.remove() else entry.setValue(nextVal)
+                    }
                 }
+                lookbackBuffer.recordAndWindow(snapshot)
+            } else {
+                lookbackBuffer.windowFor(sym, tfNorm).ifEmpty { listOf(snapshot) }
             }
 
+            val maxSessions = effectiveCfg.maxConcurrentSessions.coerceAtLeast(1)
             for (record in enabledRules) {
                 val rule = record.rule
                 if (!rule.enabled) continue
@@ -340,11 +402,26 @@ class LocalRuleEventRecorder(
                 if (!symScope.isNullOrEmpty() && !symScope.equals(sym, ignoreCase = true)) {
                     continue
                 }
-                val eval = ResearchRuleEvaluator.evaluate(record, historyWindow)
-                if (!eval.matched) continue
 
-                val eventId = "local-${record.id}-${sym}-${tfNorm}-$obsTs"
-                if (eventId in knownEventIds) {
+                val ruleRevKey = RuleRevisionKey(sym, tfNorm, record.id, record.revision)
+                if (snapshot.barCloseTimeMs <= (lastRuleBarClose[ruleRevKey] ?: 0L)) {
+                    alreadyEvaluated++
+                    continue
+                }
+
+                val eval = ResearchRuleEvaluator.evaluate(record, historyWindow)
+                if (!eval.matched) {
+                    lastRuleBarClose[ruleRevKey] = snapshot.barCloseTimeMs
+                    if (eval.missingFields.isNotEmpty()) {
+                        missingLookback++
+                    }
+                    continue
+                }
+
+                val eventId = "local-${record.id}-r${record.revision}-${sym}-${tfNorm}-$obsTs"
+                val legacyEventId = "local-${record.id}-${sym}-${tfNorm}-$obsTs"
+                if (eventId in knownEventIds || (record.revision == 1 && legacyEventId in knownEventIds)) {
+                    lastRuleBarClose[ruleRevKey] = snapshot.barCloseTimeMs
                     conflictsSkipped++
                     continue
                 }
@@ -352,12 +429,15 @@ class LocalRuleEventRecorder(
                 val ruleKey = RuleKey(sym, tfNorm, record.id)
                 val remaining = cooldownRemaining[ruleKey] ?: 0
                 if (remaining > 0) {
+                    lastRuleBarClose[ruleRevKey] = snapshot.barCloseTimeMs
                     suppressed++
                     continue
                 }
-                if (activeTrajectories.size >= effectiveCfg.maxConcurrentSessions.coerceAtLeast(1)) {
+                if (activeTrajectories.size >= maxSessions) {
+                    sessionCapSkipped++
                     continue
                 }
+                lastRuleBarClose[ruleRevKey] = snapshot.barCloseTimeMs
 
                 // Honor RecordEventAction / TagEventAction parameters bounded by BoundedRecordingConfig
                 val recordAction = rule.actions.filterIsInstance<RecordEventAction>().firstOrNull()
@@ -479,7 +559,10 @@ class LocalRuleEventRecorder(
             updatedOutcomes = updatedOutcomes,
             newlyTriggeredCount = newlyTriggered,
             cooldownSuppressedCount = suppressed,
-            conflictsSkippedCount = conflictsSkipped
+            conflictsSkippedCount = conflictsSkipped,
+            alreadyEvaluatedCount = alreadyEvaluated,
+            missingLookbackCount = missingLookback,
+            sessionCapSkippedCount = sessionCapSkipped
         )
     }
 
@@ -513,6 +596,10 @@ class LocalRuleEventRecorder(
         booleanValues = s.booleanValues,
         missingFields = s.missingFields
     )
+
+    companion object {
+        const val MAX_RULE_WATERMARKS = 25_000
+    }
 }
 
 /**

@@ -49,7 +49,7 @@ data class BoundedRecordingConfig(
     val postTriggerPoints: Int = 5,
     val samplingIntervalMs: Long = 15_000L,
     val cooldownScans: Int = 3,
-    val maxConcurrentSessions: Int = 4,
+    val maxConcurrentSessions: Int = 64,
     val maxRamBufferPoints: Int = 30,
     val retentionDays: Int = 30,
     val minFreeSpaceMb: Long = 500L

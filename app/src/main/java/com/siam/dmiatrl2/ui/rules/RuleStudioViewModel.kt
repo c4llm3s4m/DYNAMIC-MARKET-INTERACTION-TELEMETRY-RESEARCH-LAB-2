@@ -46,6 +46,7 @@ import com.siam.dmiatrl2.core.rules.RuleEvaluationRunReport
 import com.siam.dmiatrl2.core.rules.RuleEvaluationRunner
 import com.siam.dmiatrl2.core.rules.RuleJsonCodec
 import com.siam.dmiatrl2.core.rules.RuleValidator
+import com.siam.dmiatrl2.core.rules.SnapshotLookbackBuffer
 import com.siam.dmiatrl2.core.rules.TagEventAction
 import com.siam.dmiatrl2.core.rules.TelemetryCategory
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
@@ -119,6 +120,7 @@ data class RuleStudioUiState(
     val recordingConfig: BoundedRecordingConfig = BoundedRecordingConfig(),
     val isBusy: Boolean = false,
     val notice: String? = null,
+    val lastRecorderSummary: String? = null,
     val allowedExportTypes: List<AllowedExportType> = ScannerParityExporter.allowedTypes
 )
 
@@ -146,9 +148,21 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     private val _uiState = MutableStateFlow(RuleStudioUiState())
     val uiState: StateFlow<RuleStudioUiState> = _uiState.asStateFlow()
 
+    @Volatile private var wasScanning = false
+    @Volatile private var cycleTriggered = 0
+    @Volatile private var cycleAlreadyEvaluated = 0
+    @Volatile private var cycleCooldown = 0
+    @Volatile private var cycleMissingLookback = 0
+    @Volatile private var cycleSessionCapSkipped = 0
+    @Volatile private var cycleConflicts = 0
+
     init {
         viewModelScope.launch {
             scheduler.state.collect { schState ->
+                if (schState.isScanningNow && !wasScanning) {
+                    resetCycleCounters()
+                }
+                wasScanning = schState.isScanningNow
                 _uiState.update { st ->
                     val mergedLive = if (schState.latestSnapshots.isEmpty()) st.liveSnapshots
                     else (schState.latestSnapshots + st.liveSnapshots)
@@ -165,6 +179,10 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             val outcomes = researchStore.loadOutcomes(limit = 500)
             val snaps = researchStore.loadSnapshots()
             val totalSnaps = researchStore.countSnapshots()
+            val recentForLookback = researchStore.loadRecentSnapshotsBySeries(
+                maxPerSeries = SnapshotLookbackBuffer.DEFAULT_MAX_BARS_PER_SERIES
+            )
+            eventRecorder.hydrateLookbackBuffer(recentForLookback)
             var restoredConfig = _uiState.value.recordingConfig
             researchStore.loadEngineState()?.let { persisted ->
                 hysteresisTracker.restoreStates(persisted.hysteresis)
@@ -172,7 +190,8 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 eventRecorder.restoreState(
                     barCloseByKey = persisted.lastEvaluatedBarClose,
                     cooldownByKey = persisted.cooldownRemaining,
-                    existingEventIds = events.map { it.eventId }
+                    existingEventIds = events.map { it.eventId },
+                    ruleBarCloseByKey = persisted.lastRuleBarClose
                 )
                 persisted.recordingConfigJson?.let { rawCfg ->
                     runCatching {
@@ -272,6 +291,15 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         barCloseMs: Long
     ): TelemetrySnapshot? = researchStore.findSnapshotForBar(symbol, tf.apiValue, barCloseMs)
 
+    private fun resetCycleCounters() {
+        cycleTriggered = 0
+        cycleAlreadyEvaluated = 0
+        cycleCooldown = 0
+        cycleMissingLookback = 0
+        cycleSessionCapSkipped = 0
+        cycleConflicts = 0
+    }
+
     private suspend fun handleLocalSnapshot(snapshot: TelemetrySnapshot, deferUiReload: Boolean) {
         val enabledRules = _uiState.value.rules.filter { it.enabled }
         val step = eventRecorder.onSnapshot(snapshot, enabledRules)
@@ -282,6 +310,12 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         }
         researchStore.upsertSnapshot(snapshot)
         val totalConflicts = step.conflictsSkippedCount + skippedEv + skippedOut
+        cycleTriggered += step.newlyTriggeredCount
+        cycleAlreadyEvaluated += step.alreadyEvaluatedCount
+        cycleCooldown += step.cooldownSuppressedCount
+        cycleMissingLookback += step.missingLookbackCount
+        cycleSessionCapSkipped += step.sessionCapSkippedCount
+        cycleConflicts += totalConflicts
 
         if (deferUiReload && step.updatedEvents.isEmpty() && step.updatedOutcomes.isEmpty() && totalConflicts == 0) {
             return
@@ -311,6 +345,15 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private suspend fun handleCycleCompleted() {
+        val summary = formatRecorderCycleSummary(
+            triggered = cycleTriggered,
+            alreadyEvaluated = cycleAlreadyEvaluated,
+            cooldown = cycleCooldown,
+            missingLookback = cycleMissingLookback,
+            sessionCapSkipped = cycleSessionCapSkipped,
+            conflicts = cycleConflicts
+        )
+        resetCycleCounters()
         persistEngineState()
         val events = researchStore.loadEvents(limit = 500)
         val outcomes = mergeOutcomes(researchStore.loadOutcomes(limit = 500), _uiState.value.outcomes)
@@ -321,7 +364,8 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 events = events,
                 outcomes = outcomes,
                 importedSnapshots = snaps,
-                totalSnapshotCount = totalSnaps
+                totalSnapshotCount = totalSnaps,
+                lastRecorderSummary = summary
             )
         }
     }
@@ -334,6 +378,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             hysteresis = hysteresisTracker.exportStates(),
             oiStreaks = historyBuffer.exportOiStreaks(),
             lastEvaluatedBarClose = eventRecorder.exportLastEvaluatedBarClose(),
+            lastRuleBarClose = eventRecorder.exportLastRuleBarClose(),
             cooldownRemaining = eventRecorder.exportCooldownRemaining(),
             recordingConfigJson = cfgJson,
             savedAtMs = System.currentTimeMillis()
@@ -1065,4 +1110,16 @@ internal fun resolveAuthoringPathOnSave(
         return draftPath
     }
     return fallbackPath
+}
+
+internal fun formatRecorderCycleSummary(
+    triggered: Int,
+    alreadyEvaluated: Int,
+    cooldown: Int,
+    missingLookback: Int,
+    sessionCapSkipped: Int,
+    conflicts: Int = 0
+): String = buildString {
+    append("triggered=$triggered · skip: wm=$alreadyEvaluated, cd=$cooldown, lb=$missingLookback, cap=$sessionCapSkipped")
+    if (conflicts > 0) append(", dup=$conflicts")
 }

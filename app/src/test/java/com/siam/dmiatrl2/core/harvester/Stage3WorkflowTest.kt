@@ -166,6 +166,7 @@ class Stage3WorkflowTest {
         assertEquals(2, recorder.activeSessionCount())
 
         val bullEv = triggerRes.updatedEvents.first { it.ruleId == "r-bull" }
+        val neutEv = triggerRes.updatedEvents.first { it.ruleId == "r-neut" }
         assertEquals(ObservationProvenance.DMIATRL2_LOCAL_ENGINE, bullEv.provenance)
         assertEquals(RecordingStatus.COLLECTING, bullEv.recordingStatus)
         assertEquals(listOf(-2, -1, 0), bullEv.points.map { it.stepOffset })
@@ -203,7 +204,7 @@ class Stage3WorkflowTest {
         assertTrue("SMPE_RATIO" in bullOut4.missingFields)
 
         // Verify NEUTRAL outcome has NO win/loss directionalReturnPct
-        val neutOut4 = step4.updatedOutcomes.first { it.outcomeId == "out-local-r-neut-BTCUSDT-5m-${t0 + 2 * barMs + barMs - 1L}" }
+        val neutOut4 = step4.updatedOutcomes.first { it.outcomeId == "out-${neutEv.eventId}" }
         assertEquals(OutcomeStatus.RESOLVED, neutOut4.status)
         assertEquals(-2.0, neutOut4.rawReturnPct!!, 1e-6)
         assertNull("NEUTRAL rule must not impose directionalReturnPct", neutOut4.directionalReturnPct)

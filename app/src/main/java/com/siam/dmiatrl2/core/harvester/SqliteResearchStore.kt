@@ -545,6 +545,37 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
     }
 
     /**
+     * Loads up to [maxPerSeries] most recent closed snapshots per `(symbol, timeframe)`
+     * ordered oldest → newest to hydrate [com.siam.dmiatrl2.core.rules.SnapshotLookbackBuffer]
+     * on startup without loading full historical archives into RAM.
+     */
+    suspend fun loadRecentSnapshotsBySeries(
+        maxPerSeries: Int = 20,
+        maxTotalScan: Int = 15_000
+    ): List<TelemetrySnapshot> = withContext(Dispatchers.IO) {
+        val safePerSeries = maxPerSeries.coerceIn(1, 50)
+        val countsBySeries = HashMap<String, Int>()
+        val selected = ArrayList<TelemetrySnapshot>()
+        readableDatabase.rawQuery(
+            "SELECT symbol, timeframe, snapshot_json FROM imported_snapshots WHERE bar_close_ms > 0 ORDER BY bar_close_ms DESC LIMIT ?",
+            arrayOf(maxTotalScan.coerceAtLeast(1).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val key = "${c.getString(0).trim().uppercase()}|${c.getString(1).trim().lowercase()}"
+                val seen = countsBySeries[key] ?: 0
+                if (seen >= safePerSeries) continue
+                val snap = runCatching {
+                    json.decodeFromString(TelemetrySnapshot.serializer(), c.getString(2))
+                }.getOrNull() ?: continue
+                countsBySeries[key] = seen + 1
+                selected.add(snap)
+            }
+        }
+        selected.sortWith(compareBy<TelemetrySnapshot>({ it.barCloseTimeMs }, { it.capturedAtMs }))
+        selected
+    }
+
+    /**
      * Looks up an exact persisted snapshot for `(symbol, timeframe, barCloseMs)` within
      * [toleranceMs], preferring `DMIATRL2_LOCAL_ENGINE` over reconstructed or archive rows.
      */

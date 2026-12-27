@@ -266,6 +266,15 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                         maxLines = 1
                     )
                 }
+                state.lastRecorderSummary?.let { summary ->
+                    Text(
+                        summary,
+                        color = if (summary.startsWith("triggered=0")) TextSec else BullGreen,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
