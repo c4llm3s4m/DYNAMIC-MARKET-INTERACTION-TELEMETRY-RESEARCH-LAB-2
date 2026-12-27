@@ -42,7 +42,7 @@ class Stage1WorkflowTest {
             captureLagMs = 1_000L,
             provenance = ObservationProvenance.SCANNER_IMPORTED_ARCHIVE,
             availability = if (struct == null || oiDelta == null) TelemetryAvailability.PARTIAL else TelemetryAvailability.AVAILABLE,
-            schemaVersion = "ml_harvest_v4",
+            schemaVersion = "dmiatrl2_v5",
             numericValues = nums
         )
     }

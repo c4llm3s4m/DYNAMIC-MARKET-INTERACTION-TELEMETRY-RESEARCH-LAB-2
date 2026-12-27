@@ -112,9 +112,9 @@ class RuleStudioAndExportTest {
     }
 
     @Test
-    fun `RestrictedExporter allows ONLY Trajectory and ML Harvest exports`() {
+    fun `RestrictedExporter allows ONLY Trajectory export after ML Harvest removal`() {
         assertEquals(
-            listOf(AllowedExportType.TRAJECTORY_EXPORT, AllowedExportType.ML_HARVEST_EXPORT),
+            listOf(AllowedExportType.TRAJECTORY_EXPORT),
             RestrictedExporter.allowedTypes
         )
         val ev = RecordedObservationEvent(

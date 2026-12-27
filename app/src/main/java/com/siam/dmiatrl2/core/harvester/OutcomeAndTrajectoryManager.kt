@@ -3,9 +3,7 @@ package com.siam.dmiatrl2.core.harvester
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.rules.RuleDirection
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
-import com.siam.dmiatrl2.core.telemetry.StreamingMlHarvestImporter
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
-import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.InputStream
@@ -66,10 +64,10 @@ object ScannerHarvesterMapper {
     fun parseOutcomesCsv(csv: String): List<TrackedOutcome> {
         val lines = csv.lineSequence().filter { it.isNotBlank() }.toList()
         if (lines.size < 2) return emptyList()
-        val header = StreamingMlHarvestImporter.parseCsvLine(lines.first().removePrefix("\uFEFF")).map { it.trim() }
+        val header = CsvLineParser.parseCsvLine(lines.first().removePrefix("\uFEFF")).map { it.trim() }
         val idx = header.withIndex().associate { (i, h) -> h to i }
         return lines.drop(1).mapNotNull { line ->
-            val cols = StreamingMlHarvestImporter.parseCsvLine(line)
+            val cols = CsvLineParser.parseCsvLine(line)
             fun cell(name: String): String? = idx[name]?.let { cols.getOrNull(it)?.trim() }?.takeIf { it.isNotEmpty() }
             fun numAny(vararg names: String): Double? = names.firstNotNullOfOrNull { cell(it)?.toDoubleOrNull()?.takeIf { d -> d.isFinite() } }
             fun longAny(vararg names: String): Long? = names.firstNotNullOfOrNull { cell(it)?.toLongOrNull() }
@@ -147,7 +145,7 @@ object ScannerHarvesterMapper {
     fun parseTrajectoriesStream(stream: InputStream, maxEvents: Int = 60): List<RecordedObservationEvent> {
         val reader = BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
         val headerLine = reader.readLine()?.removePrefix("\uFEFF") ?: return emptyList()
-        val header = StreamingMlHarvestImporter.parseCsvLine(headerLine).map { it.trim() }
+        val header = CsvLineParser.parseCsvLine(headerLine).map { it.trim() }
         val idx = header.withIndex().associate { (i, h) -> h to i }
         val buckets = LinkedHashMap<String, MutableList<Pair<TrajectoryPoint, Map<String, String?>>>>()
 
@@ -157,7 +155,7 @@ object ScannerHarvesterMapper {
                 line = reader.readLine()
                 continue
             }
-            val cols = StreamingMlHarvestImporter.parseCsvLine(line)
+            val cols = CsvLineParser.parseCsvLine(line)
             fun cell(name: String): String? = idx[name]?.let { cols.getOrNull(it)?.trim() }?.takeIf { it.isNotEmpty() }
             val outcomeId = cell("outcomeId") ?: run {
                 line = reader.readLine()
@@ -332,16 +330,15 @@ object ResearchListFilters {
 }
 
 /**
- * Strictly restricted exporter supporting ONLY:
- * 1. [AllowedExportType.TRAJECTORY_EXPORT]
- * 2. [AllowedExportType.ML_HARVEST_EXPORT]
+ * Restricted trajectory CSV exporter.
+ * ML Harvest export was removed in Batch A; Scanner-parity rule performance and
+ * trajectory CSV exports will replace this in Batch C.
  *
  * Streams directly to an [OutputStream] to keep memory bounded.
  */
 object RestrictedExporter {
     val allowedTypes: List<AllowedExportType> = listOf(
-        AllowedExportType.TRAJECTORY_EXPORT,
-        AllowedExportType.ML_HARVEST_EXPORT
+        AllowedExportType.TRAJECTORY_EXPORT
     )
 
     val TRAJECTORY_NUM_KEYS: List<String> = listOf(
@@ -349,7 +346,6 @@ object RestrictedExporter {
         "OI_DELTA_PCT", "OI_20B_PCT", "SMPE_RATIO", "DELTA_PCT",
         "EFFORT_RATIO", "VOL_SCALE", "RAW_INTENSITY", "MARK_INDEX_BASIS", "FUNDING_RATE"
     )
-    val HARVEST_NUM_KEYS: List<String> = listOf("LIVE_PRICE") + TRAJECTORY_NUM_KEYS
 
     val ALL_ENUM_KEYS: List<String> = listOf(
         "CONFIRMED_STAGE", "BEAR_SUB_STAGE", "OI_REGIME", "OI_20B_REGIME",
@@ -417,45 +413,6 @@ object RestrictedExporter {
                     w.newLine()
                     rows++
                 }
-            }
-            w.flush()
-        }
-        return rows
-    }
-
-    fun exportMlHarvestSnapshotsCsv(snapshots: List<TelemetrySnapshot>, output: OutputStream): Int =
-        exportMlHarvestSnapshotsStreaming(output) { emit ->
-            for (s in snapshots) emit(s)
-        }
-
-    /** Streaming ML Harvest CSV exporter — writes rows directly as produced (no 200-row RAM cap). */
-    fun exportMlHarvestSnapshotsStreaming(
-        output: OutputStream,
-        producer: ((TelemetrySnapshot) -> Unit) -> Unit
-    ): Int {
-        var rows = 0
-        val header = listOf(
-            "observationId", "symbol", "timeframe", "barOpenTimeMs", "barCloseTimeMs",
-            "capturedAtMs", "captureLagMs", "provenance", "availability", "schemaVersion"
-        ) + HARVEST_NUM_KEYS + ALL_ENUM_KEYS + ALL_BOOL_KEYS + listOf("missingFields")
-        BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8)).use { w ->
-            w.write(header.joinToString(","))
-            w.newLine()
-            producer { s ->
-                val base = listOf(
-                    esc(s.observationId), esc(s.symbol), esc(s.timeframe),
-                    s.barOpenTimeMs.toString(), s.barCloseTimeMs.toString(),
-                    s.capturedAtMs.toString(), s.captureLagMs.toString(),
-                    s.provenance.name, s.availability.name, esc(s.schemaVersion)
-                )
-                val nums = HARVEST_NUM_KEYS.map { k ->
-                    s.numericValues[k]?.takeIf { it.isFinite() }?.toString().orEmpty()
-                }
-                val enums = ALL_ENUM_KEYS.map { k -> esc(s.enumValues[k].orEmpty()) }
-                val bools = ALL_BOOL_KEYS.map { k -> s.booleanValues[k]?.toString().orEmpty() }
-                w.write((base + nums + enums + bools + listOf(esc(s.missingFields.joinToString(";")))).joinToString(","))
-                w.newLine()
-                rows++
             }
             w.flush()
         }

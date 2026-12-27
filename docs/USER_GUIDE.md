@@ -2,7 +2,7 @@
 
 **Dynamic Market Interaction and Telemetry Research Lab** — a standalone, user-directed Android market research workbench for Binance USD-M perpetual futures.
 
-> **No PerpRadarScanner APK required.** DMIATRL2 runs its own pure-Kotlin V5 engine pipeline (`DMIATRL2_LOCAL_ENGINE`), multi-timeframe scheduler, rule event recorder, outcome tracker, and daily UTC ML Harvest store directly on the device. There is no PaperBot, no live trading, no autonomous strategy invention, and no embedded AI interpretation.
+> **No PerpRadarScanner APK required.** DMIATRL2 runs its own pure-Kotlin V5 engine pipeline (`DMIATRL2_LOCAL_ENGINE`), multi-timeframe scheduler, rule event recorder, and outcome tracker directly on the device. There is no PaperBot, no live trading, no autonomous strategy invention, and no embedded AI interpretation. The ML Harvest archive writer/importer/tab was removed in Batch A.
 
 ---
 
@@ -16,7 +16,7 @@ Every observation carries an explicit provenance tag — missing fields are reco
 
 - **`DMIATRL2_LOCAL_ENGINE` (`Local Engine`)** — Computed locally by DMIATRL2's ported pure-Kotlin V5 pipeline from live Binance Futures REST data (`klines` + `takerBuyBaseVolume`, `openInterestHist`, `topLongShortPositionRatio`, `globalLongShortAccountRatio`, `premiumIndex`, `ticker/24hr`).
 - **`DMIATRL2_CHART_ONLY` (`Chart Only`)** — OHLCV candle saved without a matching local V5 snapshot (e.g., an older historical candle selected on the chart).
-- **`SCANNER_IMPORTED_ARCHIVE` (`Scanner Archive`)** — Historical rows imported offline from a header-validated `.csv` or `.zip` ML Harvest archive (no PerpRadarScanner install required).
+- **`SCANNER_IMPORTED_ARCHIVE` (`Scanner Archive`)** — Legacy provenance tag retained solely so pre-existing SQLite snapshot rows remain readable.
 
 ---
 
@@ -25,7 +25,7 @@ Every observation carries an explicit provenance tag — missing fields are reco
 - **Symbol & Timeframe Selector:** Fetches native Binance USD-M perpetual `/fapi/v1/klines` (`1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1D`) cached in SQLite (`dmiatrl2_chart.db` v2) including nullable `taker_buy_base_volume` for offline order-flow delta accuracy.
   - Note: Binance `/futures/data/*` (OI and long/short ratios) has no native `1m` endpoint, so `1m` requests clamp strictly to `5m` and display honest mismatch metadata.
 - **Standalone Header Status Pill (`Local: Idle` / `Local: Scanning` / `Local: N rows`):** Replaces the retired IPC badge. Tap it to open **Local Telemetry & Engine Status**, which runs the local V5 pipeline on the active chart and displays `STRUCT`, `TACT`, `INV`, `CROWD`, `TRADE`, `SMPE`, `OI Δ%`, `Delta%`, `Effort`, `VALT`, `Basis%`, `Fund%`, `Stage`, `OI Reg`, `Flow`, `Intent`, `Tier`, and any `missingFields`.
-- **Independent Indicator Toggles (`RAVV`, `TSI`, `RIT`):** Pure-Kotlin ports decoupled from rule evaluation.
+- **Independent Indicator Toggles & Settings (`RAVV`, `TSI`, `RIT` + Gear):** Pure-Kotlin ports decoupled from rule evaluation. Tap the gear button next to the indicator pills to customize inputs, visibility, colors, or reset to defaults (persisted locally via `SharedPreferences`).
 - **Four Interaction Modes:**
   1. **Crosshair** — Pan/zoom and inspect OHLCV.
   2. **Candle** — Select a single closed or forming bar.
@@ -37,9 +37,9 @@ Every observation carries an explicit provenance tag — missing fields are reco
 
 ---
 
-## 3. Rule Studio & Harvester (4 Tabs)
+## 3. Rule Studio & Harvester (3 Tabs)
 
-Tap **`Studio`** in the chart header to open **Rule Studio & Harvester** (no PaperBot tab).
+Tap **`Studio`** in the chart header to open **Rule Studio & Harvester** (no PaperBot tab, no ML Harvest tab).
 
 ### A. Rules Tab
 - **Local Scanner Control Bar (Foreground-Scoped):**
@@ -66,19 +66,11 @@ Tap **`Studio`** in the chart header to open **Rule Studio & Harvester** (no Pap
 - Tracks forward outcomes linked to triggered local rules with provenance labels, compact filter bar, `MFE`/`MAE`, excursion timing (`minutesToMfe` / `minutesToMae`), and missing-field coverage.
 - `BULLISH` and `BEARISH` report directional returns; **`NEUTRAL`** reports **raw movement only (no win/loss label)**.
 - Tap any outcome card to open its linked trajectory sheet or seed Method 3.
-
-### D. ML Harvest Tab
-- **Standalone ML Harvest Archive:** Displays active local schema tag (`dmiatrl2_harvest_v4_compact` with explicit `schemaVersion`, `provenance`, and `missingFields` columns) and total snapshot count in SQLite.
-- **Local Storage & Retention:** Shows daily UTC archive file count, disk KB, Research DB KB, free disk MB vs. `minFreeSpaceMb` guard (`500 MB`), `retentionDays` (`30d`), oldest UTC date, and **`Prune Old Data (>30d)`**. Writes pause automatically if free disk drops below the safety guard.
-- **Offline Archive Import (`Import CSV / ZIP`):** Header-name-validated streaming importer (`StreamingMlHarvestImporter`) tagging `SCANNER_IMPORTED_ARCHIVE` — historical PerpRadar v4 archives stay usable indefinitely.
-- **Permitted Exports (STRICTLY RESTRICTED):**
-  1. **`Trajectory Export`** (`.csv`, streaming)
-  2. **`ML Harvest Export`** (`.csv`, streaming)
+- Includes **`Trajectory Export`** (`.csv`, streaming; Scanner-parity rule performance & trajectory exports land in Batch C).
 
 ---
 
 ## 4. Known Current Limitations
 - **Foreground-scoped polling only:** `LocalMarketScheduler` pauses when the app exits or `Pause` is tapped (no hidden background daemon/foreground service).
-- **Compact local archive schema:** Daily UTC archives use `dmiatrl2_harvest_v4_compact` (core telemetry + provenance + `missingFields`) rather than a 187-column dump; offline import still reads full 187-column v4 CSV/ZIP archives seamlessly.
 - **In-memory `PRE` ring buffers:** Rolling `PRE` buffers rebuild on process start; in-flight `COLLECTING` windows are honestly transitioned to `INTERRUPTED` on restart.
-- **Historical REST candle loading:** Live chart updates use REST polling/refresh rather than WebSocket streaming.
+- **Historical snapshots table preserved read-only:** The `imported_snapshots` SQLite table remains intact for Replay Evaluation and `findSnapshotForBar(...)`; ML Harvest CSV archive writing/importing/exporting has been removed.

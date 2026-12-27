@@ -44,7 +44,7 @@ com.siam.dmiatrl2
 - `ScannerTelemetryClient` / `AndroidScannerTelemetryClient` — typed read-only IPC client via `openFileDescriptor(uri, "r")`.
 - `ProviderHealthMapper` — deterministic mapping to `CONNECTED`, `STALE`, `NO_DATA`, `PERMISSION_DENIED`, `NOT_INSTALLED`, `ERROR`.
 - `TelemetrySnapshot` — preserves `symbol`, `timeframe`, `barOpenTimeMs`, `barCloseTimeMs`, `capturedAtMs`, `captureLagMs`, `provenance`, `availability`, `schemaVersion`, `headerFingerprint`, `methodologyTag`, nullable typed maps, and `missingFields`.
-- `MlHarvestArchiveImporter` — read-only streaming `.csv`/`.zip` importer matching columns **strictly by header name**.
+- *(Historical note: `MlHarvestArchiveImporter` / `StreamingMlHarvestImporter` removed in Batch A; `ObservationProvenance.SCANNER_IMPORTED_ARCHIVE` and `SCANNER_IPC_LIVE` stay solely to deserialize pre-existing SQLite rows.)*
 
 ### 2.2 `core.chart`
 - `ChartTimeframe`, `OhlcvCandle` — chronological OHLCV; gaps preserved explicitly, never interpolated.
@@ -67,13 +67,13 @@ com.siam.dmiatrl2
 - Compatible with Scanner `TelemetryCatalog` field IDs where supported.
 
 ### 2.4 `core.harvester`
-- Scanner-equivalent tabs planned for subsequent parts: **Rules**, **Events**, **Outcomes**, **ML Harvest**.
-- Chart-driven **Capture Now** (triggered from the chart selection workflow, not buried in ML Harvest).
+- Scanner-equivalent tabs: **Rules**, **Events**, **Outcomes** *(ML Harvest tab and archive writer removed in Batch A)*.
+- Chart-driven **Capture Now** (triggered from the chart selection workflow).
 - Selectable pre/post trajectory rows (`t-N ... t0 ... t+N`) with distinct `PRE` / `TRIGGER` / `POST` roles and per-row telemetry inspection/rule creation.
 - Bounded recording config (`BoundedRecordingConfig`: pre/post counts, interval, cooldown, concurrent sessions, RAM buffer cap, retention days, minimum free space).
 - Recording statuses: `COLLECTING`, `COMPLETE`, `INTERRUPTED`, `INCOMPLETE`.
 - Outcomes: `BULLISH` (`+raw`), `BEARISH` (`-raw`), `NEUTRAL` (preserves raw `mfePct`/`maePct`, excluded from win rate / avg edge).
-- **Export restrictions (`AllowedExportType`):** ONLY **`TRAJECTORY_EXPORT`** and **`ML_HARVEST_EXPORT`**. No general copy/share/event/outcome CSV exports.
+- **Exports (`AllowedExportType`):** Currently **`TRAJECTORY_EXPORT`** only *(Scanner-parity rule performance & trajectory CSV exports replace this in Batch C; `ML_HARVEST_EXPORT` removed in Batch A)*.
 
 ---
 
@@ -103,7 +103,7 @@ Future implementation will use separate, WAL-mode tables with strict retention i
 6. **`recorded_events`** — `event_id` PK; `session_id, rule_id, rule_revision, direction, symbol, timeframe, trigger_ts_ms, captured_at_ms, provenance, availability, recording_status, target_pre, target_post, sampling_interval_ms, missing_fields_json`.
 7. **`trajectory_points`** — `(event_id, step_offset)` PK; `role, timestamp_ms, bar_open_ms, is_closed, price, provenance, availability, numeric_json, enum_json, boolean_json, missing_fields_json`.
 8. **`tracked_outcomes`** — `outcome_id` PK; `event_id, rule_id, rule_revision, direction, symbol, timeframe, status, triggered_at_ms, expires_at_ms, resolved_at_ms, entry_price, current_price, exit_price, raw_return_pct, directional_return_pct, mfe_pct, mae_pct, missing_fields_json`.
-9. **`ml_harvest_obs`** — `observation_id` PK; `session_id, symbol, timeframe, bar_open_ms, captured_at_ms, provenance, availability, schema_version, payload_json`. Isolated retention-pruned table for independent ML Harvest exports only.
+*(ML Harvest daily archive writer removed in Batch A; existing `imported_snapshots` SQLite rows remain readable.)*
 
 ---
 

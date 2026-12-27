@@ -2,8 +2,7 @@ package com.siam.dmiatrl2.core.rules
 
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.harvester.BoundedRecordingConfig
-import com.siam.dmiatrl2.core.harvester.HarvestAppendResult
-import com.siam.dmiatrl2.core.harvester.LocalMlHarvestStore
+import com.siam.dmiatrl2.core.harvester.CsvLineParser
 import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
 import com.siam.dmiatrl2.core.harvester.OutcomeStatus
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
@@ -13,7 +12,6 @@ import com.siam.dmiatrl2.core.harvester.TrackedOutcome
 import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
 import com.siam.dmiatrl2.core.harvester.TrajectoryRole
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
-import com.siam.dmiatrl2.core.telemetry.StreamingMlHarvestImporter
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import org.junit.Assert.assertEquals
@@ -23,7 +21,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.nio.file.Files
 
 class AuditRiskFixTest {
 
@@ -105,51 +102,6 @@ class AuditRiskFixTest {
     }
 
     @Test
-    fun mlHarvestStore_deduplicatesClosedBarsAcrossRestartAndWritesHonestBooleans() {
-        val dir = Files.createTempDirectory("dmiatrl2_dedup_test").toFile()
-        try {
-            val closeMs = 1_735_200_299_999L
-            val store1 = LocalMlHarvestStore(dir, usableSpaceBytesProvider = { 5_000L * 1_048_576L })
-            assertTrue("IS_CLEAN_BULL" in store1.headerCols)
-            assertTrue("IS_DEAD_MARKET" in store1.headerCols)
-
-            val first = store1.appendSnapshot(sampleSnapshot(closeMs, livePrice = 50_000.0, includeBooleans = true))
-            assertTrue(first is HarvestAppendResult.Written)
-
-            // Same closed bar polled 30s later with drifting live price MUST be skipped
-            val dupSameInstance = store1.appendSnapshot(sampleSnapshot(closeMs, capturedAtMs = closeMs + 32_000L, livePrice = 50_150.0))
-            assertTrue(dupSameInstance is HarvestAppendResult.SkippedDuplicate)
-
-            // Fresh store instance simulating process restart must hydrate seen keys from CSV
-            val store2 = LocalMlHarvestStore(dir, usableSpaceBytesProvider = { 5_000L * 1_048_576L })
-            val dupAfterRestart = store2.appendSnapshot(sampleSnapshot(closeMs, capturedAtMs = closeMs + 62_000L, livePrice = 50_220.0))
-            assertTrue(dupAfterRestart is HarvestAppendResult.SkippedDuplicate)
-
-            // Next closed bar writes cleanly with missing booleans left blank (NOT coerced to false)
-            val nextCloseMs = closeMs + 300_000L
-            val second = store2.appendSnapshot(sampleSnapshot(nextCloseMs, includeBooleans = false))
-            assertTrue(second is HarvestAppendResult.Written)
-
-            val csvFile = File(dir, (first as HarvestAppendResult.Written).fileName)
-            val lines = csvFile.readLines(Charsets.UTF_8)
-            assertEquals("Header + exactly 2 unique closed bars", 3, lines.size)
-
-            val headers = StreamingMlHarvestImporter.parseCsvLine(lines[0])
-            val row1 = StreamingMlHarvestImporter.parseCsvLine(lines[1])
-            val row2 = StreamingMlHarvestImporter.parseCsvLine(lines[2])
-            val cleanBullIdx = headers.indexOf("IS_CLEAN_BULL")
-            val choppyIdx = headers.indexOf("IS_CHOPPY")
-            val deadIdx = headers.indexOf("IS_DEAD_MARKET")
-            assertEquals("true", row1[cleanBullIdx])
-            assertEquals("false", row1[choppyIdx])
-            assertEquals("", row1[deadIdx]) // missing -> blank, never "false"
-            assertEquals("", row2[cleanBullIdx]) // missing -> blank, never "false"
-        } finally {
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
     fun restrictedExporter_includesAllNumericsEnumsBooleansAndOutcomeMfeMae() {
         val snap = sampleSnapshot(1_735_200_299_999L)
         val ev = RecordedObservationEvent(
@@ -182,8 +134,8 @@ class AuditRiskFixTest {
         val trajOut = ByteArrayOutputStream()
         assertEquals(1, RestrictedExporter.exportTrajectoriesCsv(listOf(ev), trajOut, listOf(outcome)))
         val trajLines = trajOut.toString(Charsets.UTF_8.name()).trim().lines()
-        val trajHeaders = StreamingMlHarvestImporter.parseCsvLine(trajLines[0])
-        val trajRow = StreamingMlHarvestImporter.parseCsvLine(trajLines[1])
+        val trajHeaders = CsvLineParser.parseCsvLine(trajLines[0])
+        val trajRow = CsvLineParser.parseCsvLine(trajLines[1])
         for (col in listOf(
             "SMPE_RATIO", "VOL_SCALE", "RAW_INTENSITY", "MARK_INDEX_BASIS", "FUNDING_RATE",
             "BEAR_SUB_STAGE", "OI_20B_REGIME", "CONSENSUS", "INTENT", "TRADEABILITY_TIER",
@@ -195,21 +147,6 @@ class AuditRiskFixTest {
         assertEquals("-0.5", trajRow[trajHeaders.indexOf("maePct")])
         assertEquals("true", trajRow[trajHeaders.indexOf("IS_CLEAN_BULL")])
         assertEquals("", trajRow[trajHeaders.indexOf("IS_DEAD_MARKET")])
-
-        val harvestOut = ByteArrayOutputStream()
-        assertEquals(1, RestrictedExporter.exportMlHarvestSnapshotsCsv(listOf(snap), harvestOut))
-        val hLines = harvestOut.toString(Charsets.UTF_8.name()).trim().lines()
-        val hHeaders = StreamingMlHarvestImporter.parseCsvLine(hLines[0])
-        val hRow = StreamingMlHarvestImporter.parseCsvLine(hLines[1])
-        for (col in listOf(
-            "MARK_INDEX_BASIS", "FUNDING_RATE", "BEAR_SUB_STAGE", "OI_20B_REGIME",
-            "IS_CLEAN_BULL", "IS_DEAD_MARKET", "HAS_SQUEEZE_RISK"
-        )) {
-            assertTrue("ML Harvest export CSV missing column $col", col in hHeaders)
-        }
-        assertEquals("0.03", hRow[hHeaders.indexOf("MARK_INDEX_BASIS")])
-        assertEquals("true", hRow[hHeaders.indexOf("IS_CLEAN_BULL")])
-        assertEquals("", hRow[hHeaders.indexOf("IS_DEAD_MARKET")])
     }
 
     @Test

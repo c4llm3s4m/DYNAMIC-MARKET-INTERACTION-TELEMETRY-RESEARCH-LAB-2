@@ -14,20 +14,15 @@ import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
 import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
 import com.siam.dmiatrl2.core.harvester.AllowedExportType
 import com.siam.dmiatrl2.core.harvester.BoundedRecordingConfig
-import com.siam.dmiatrl2.core.harvester.HarvestAppendResult
 import com.siam.dmiatrl2.core.harvester.LocalMarketScheduler
-import com.siam.dmiatrl2.core.harvester.LocalMlHarvestStore
 import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
 import com.siam.dmiatrl2.core.harvester.ResearchFilterState
 import com.siam.dmiatrl2.core.harvester.RestrictedExporter
 import com.siam.dmiatrl2.core.harvester.SchedulerState
 import com.siam.dmiatrl2.core.harvester.SqliteResearchStore
-import com.siam.dmiatrl2.core.harvester.StoragePolicyGuard
-import com.siam.dmiatrl2.core.harvester.StorageUsageSummary
 import com.siam.dmiatrl2.core.harvester.TrackedOutcome
 import com.siam.dmiatrl2.core.harvester.TrajectoryPoint
-import java.io.File
 import com.siam.dmiatrl2.core.rules.AuthoringPath
 import com.siam.dmiatrl2.core.rules.ConditionOp
 import com.siam.dmiatrl2.core.rules.EvaluationSource
@@ -43,7 +38,6 @@ import com.siam.dmiatrl2.core.rules.RuleLogicOp
 import com.siam.dmiatrl2.core.rules.RuleValidator
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
 import com.siam.dmiatrl2.core.rules.TelemetryToRuleBuilder
-import com.siam.dmiatrl2.core.telemetry.StreamingMlHarvestImporter
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,8 +51,7 @@ import java.util.UUID
 enum class StudioTab(val label: String) {
     RULES("Rules"),
     EVENTS("Events"),
-    OUTCOMES("Outcomes"),
-    ML_HARVEST("ML Harvest")
+    OUTCOMES("Outcomes")
 }
 
 enum class RuleEditorMode(val label: String) {
@@ -93,7 +86,6 @@ data class RuleStudioUiState(
     val outcomesFilter: ResearchFilterState = ResearchFilterState(),
     val scheduler: SchedulerState = SchedulerState(),
     val recordingConfig: BoundedRecordingConfig = BoundedRecordingConfig(),
-    val storageSummary: StorageUsageSummary = StorageUsageSummary(),
     val isBusy: Boolean = false,
     val notice: String? = null,
     val allowedExportTypes: List<AllowedExportType> = RestrictedExporter.allowedTypes
@@ -102,16 +94,11 @@ data class RuleStudioUiState(
 class RuleStudioViewModel(application: Application) : AndroidViewModel(application) {
     private val researchStore = SqliteResearchStore(application)
     private val chartStore = SqliteChartStore(application)
-    private val importer = StreamingMlHarvestImporter()
     private val recordingConfig = BoundedRecordingConfig()
     private val binanceApi = BinanceFuturesClient()
     private val historyBuffer = TelemetryHistoryBuffer()
     private val hysteresisTracker = StageHysteresisTracker()
     private val eventRecorder = LocalRuleEventRecorder(recordingConfig)
-    private val mlHarvestStore = LocalMlHarvestStore(
-        archiveDir = File(application.filesDir, "ml_harvest_archives"),
-        config = recordingConfig
-    )
 
     /** Optional hook so ChartViewModel stays synced when Rule Studio refreshes the universe. */
     var onUniverseRefreshed: ((MarketUniverseSnapshot) -> Unit)? = null
@@ -180,9 +167,6 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     fetchedAtMs = cachedUniverse.fetchedAtMs
                 )
             }
-            val storage = withContext(Dispatchers.IO) {
-                mlHarvestStore.storageSummary(researchStore.dbSizeBytes())
-            }
             _uiState.update {
                 it.copy(
                     rules = rules,
@@ -191,7 +175,6 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     importedSnapshots = snaps,
                     totalSnapshotCount = totalSnaps,
                     recordingConfig = restoredConfig,
-                    storageSummary = storage,
                     notice = when {
                         recoveredCount > 0 -> "Marked $recoveredCount interrupted trajectory session(s); resumed ${eventRecorder.activeOutcomeCount()} pending outcome(s)."
                         changedOutcomes.isNotEmpty() -> "Updated ${changedOutcomes.size} pending outcome(s) with gap/recovery status."
@@ -272,19 +255,14 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         if (step.newlyTriggeredCount > 0) {
             persistEngineState()
         }
-        // Persist compact snapshot (CONFLICT_IGNORE keeps original capturedAtMs/provenance)
-        // + deduplicated daily UTC archive with minFreeSpaceMb guard
+        // Persist compact snapshot in SQLite (CONFLICT_IGNORE keeps original capturedAtMs/provenance)
         researchStore.upsertSnapshot(snapshot)
-        val appendRes = withContext(Dispatchers.IO) { mlHarvestStore.appendSnapshot(snapshot) }
         val totalConflicts = step.conflictsSkippedCount + skippedEv + skippedOut
 
-        if (deferUiReload && step.updatedEvents.isEmpty() && step.updatedOutcomes.isEmpty() &&
-            appendRes !is HarvestAppendResult.BlockedLowSpace && totalConflicts == 0
-        ) {
+        if (deferUiReload && step.updatedEvents.isEmpty() && step.updatedOutcomes.isEmpty() && totalConflicts == 0) {
             return
         }
 
-        val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
         val events = if (step.updatedEvents.isNotEmpty() || !deferUiReload) researchStore.loadEvents() else _uiState.value.events
         val outcomes = if (step.updatedOutcomes.isNotEmpty() || !deferUiReload) {
             mergeOutcomes(researchStore.loadOutcomes(), _uiState.value.outcomes)
@@ -297,10 +275,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 outcomes = outcomes,
                 importedSnapshots = snaps,
                 totalSnapshotCount = totalSnaps,
-                storageSummary = storage,
                 notice = when {
-                    appendRes is HarvestAppendResult.BlockedLowSpace ->
-                        "Harvest write blocked: ${appendRes.freeMb} MB free (< ${appendRes.requiredMb} MB min)."
                     totalConflicts > 0 ->
                         "Skipped $totalConflicts duplicate/terminal record conflict(s) on ${snapshot.symbol} ${snapshot.timeframe}."
                     step.newlyTriggeredCount > 0 ->
@@ -317,14 +292,12 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         val outcomes = mergeOutcomes(researchStore.loadOutcomes(limit = 500), _uiState.value.outcomes)
         val snaps = researchStore.loadSnapshots()
         val totalSnaps = researchStore.countSnapshots()
-        val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
         _uiState.update {
             it.copy(
                 events = events,
                 outcomes = outcomes,
                 importedSnapshots = snaps,
-                totalSnapshotCount = totalSnaps,
-                storageSummary = storage
+                totalSnapshotCount = totalSnaps
             )
         }
     }
@@ -355,14 +328,12 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
             val now = System.currentTimeMillis()
-            val cutoff = StoragePolicyGuard.retentionCutoffMs(now, recordingConfig)
-            val deletedFiles = withContext(Dispatchers.IO) { mlHarvestStore.pruneExpiredArchives(now) }
+            val cutoff = now - recordingConfig.retentionDays.coerceAtLeast(1).toLong() * 86_400_000L
             val deletedRows = researchStore.pruneOlderThan(cutoff)
             val events = researchStore.loadEvents()
             val outcomes = researchStore.loadOutcomes()
             val snaps = researchStore.loadSnapshots()
             val totalSnaps = researchStore.countSnapshots()
-            val storage = withContext(Dispatchers.IO) { mlHarvestStore.storageSummary(researchStore.dbSizeBytes()) }
             _uiState.update {
                 it.copy(
                     isBusy = false,
@@ -370,8 +341,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     outcomes = outcomes,
                     importedSnapshots = snaps,
                     totalSnapshotCount = totalSnaps,
-                    storageSummary = storage,
-                    notice = "Pruned $deletedFiles archive(s) & $deletedRows DB row(s) older than ${recordingConfig.retentionDays}d."
+                    notice = "Pruned $deletedRows DB row(s) older than ${recordingConfig.retentionDays}d."
                 )
             }
         }
@@ -852,36 +822,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    fun importHarvestArchiveUri(uri: Uri, sourceName: String) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, notice = "Importing $sourceName…") }
-            val summary = withContext(Dispatchers.IO) {
-                val stream = getApplication<Application>().contentResolver.openInputStream(uri)
-                    ?: return@withContext null
-                stream.use { s ->
-                    importer.importStream(s, sourceName) { snap ->
-                        researchStore.upsertSnapshot(snap)
-                    }
-                }
-            }
-            val snaps = researchStore.loadSnapshots()
-            val totalSnaps = researchStore.countSnapshots()
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    importedSnapshots = snaps,
-                    totalSnapshotCount = totalSnaps,
-                    notice = when {
-                        summary == null -> "Unable to open selected file."
-                        summary.error != null -> "Import failed: ${summary.error}"
-                        else -> "Imported ${summary.rowsImported} rows from ${summary.entriesProcessed} CSV(s), schema v${summary.schemaVersion ?: "?"}."
-                    }
-                )
-            }
-        }
-    }
-
-    /** Restricted export writer — ONLY TRAJECTORY_EXPORT or ML_HARVEST_EXPORT. */
+    /** Trajectory export writer (Scanner-parity exports land in Batch C). */
     fun exportToUri(type: AllowedExportType, uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true) }
@@ -891,9 +832,6 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 os.use { out ->
                     when (type) {
                         AllowedExportType.TRAJECTORY_EXPORT -> RestrictedExporter.exportTrajectoriesCsv(_uiState.value.events, out, _uiState.value.outcomes)
-                        AllowedExportType.ML_HARVEST_EXPORT -> RestrictedExporter.exportMlHarvestSnapshotsStreaming(out) { emit ->
-                            researchStore.streamAllSnapshots(consumer = emit)
-                        }
                     }
                 }
             }

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.HorizontalRule
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -100,6 +101,7 @@ fun ChartScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
     var showSymbolDialog by remember { mutableStateOf(false) }
+    var showIndicatorSettings by remember { mutableStateOf(false) }
     var isScrolledAway by remember { mutableStateOf(false) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
@@ -263,28 +265,45 @@ fun ChartScreen(
             }
         }
 
-        // 2. Timeframe & Indicator Toggle Strip
+        // 2. Timeframe & Indicator Toggle Strip (gear pinned right so it's never clipped)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(PanelDark)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ChartTimeframe.entries.forEach { tf ->
-                CompactPill(
-                    label = tf.label,
-                    selected = state.timeframe == tf,
-                    accent = AccentCyan,
-                    onClick = { viewModel.selectTimeframe(tf) }
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ChartTimeframe.entries.forEach { tf ->
+                    CompactPill(
+                        label = tf.label,
+                        selected = state.timeframe == tf,
+                        accent = AccentCyan,
+                        onClick = { viewModel.selectTimeframe(tf) }
+                    )
+                }
+                Text("|", color = BorderDark, fontSize = 12.sp)
+                CompactPill("RAVV", state.ravvEnabled, BullGreen) { viewModel.toggleRavv() }
+                CompactPill("TSI", state.tsiEnabled, WarnAmber) { viewModel.toggleTsi() }
+                CompactPill("RIT", state.ritEnabled, AccentCyan) { viewModel.toggleRit() }
+            }
+            IconButton(
+                onClick = { showIndicatorSettings = true },
+                modifier = Modifier.size(30.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = "Indicator settings",
+                    tint = TextSec,
+                    modifier = Modifier.size(16.dp)
                 )
             }
-            Text("|", color = BorderDark, fontSize = 12.sp)
-            CompactPill("RAVV", state.ravvEnabled, BullGreen) { viewModel.toggleRavv() }
-            CompactPill("TSI", state.tsiEnabled, WarnAmber) { viewModel.toggleTsi() }
-            CompactPill("RIT", state.ritEnabled, AccentCyan) { viewModel.toggleRit() }
         }
 
         // 3. OHLCV + Indicator Crosshair Readout Strip (scrolls cleanly on narrow screens)
@@ -379,6 +398,9 @@ fun ChartScreen(
                 showRavv = state.ravvEnabled,
                 showTsi = state.tsiEnabled,
                 showRit = state.ritEnabled,
+                ravvSettings = state.ravvSettings,
+                tsiSettings = state.tsiSettings,
+                ritSettings = state.ritSettings,
                 onCandleTap = viewModel::onCandleTapped,
                 onPriceLevelTap = viewModel::onPriceLevelTapped,
                 onCrosshairChanged = viewModel::updateCrosshair,
@@ -582,6 +604,21 @@ fun ChartScreen(
                 viewModel.selectSymbol(sym)
             },
             onDismiss = { showSymbolDialog = false }
+        )
+    }
+
+    if (showIndicatorSettings) {
+        IndicatorSettingsSheet(
+            ravvSettings = state.ravvSettings,
+            tsiSettings = state.tsiSettings,
+            ritSettings = state.ritSettings,
+            onApplyAll = { ravv, tsi, rit ->
+                viewModel.updateRavvSettings(ravv)
+                viewModel.updateTsiSettings(tsi)
+                viewModel.updateRawIntensitySettings(rit)
+            },
+            onResetKind = { kind -> viewModel.resetIndicatorSettings(kind) },
+            onDismiss = { showIndicatorSettings = false }
         )
     }
 

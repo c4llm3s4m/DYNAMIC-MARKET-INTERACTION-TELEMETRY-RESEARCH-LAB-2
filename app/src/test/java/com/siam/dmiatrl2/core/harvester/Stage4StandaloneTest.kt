@@ -13,7 +13,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 
 /**
  * JVM verification tests for Stage 4 standalone guarantees:
@@ -22,8 +21,6 @@ import java.nio.file.Files
  * 2. `LocalCaptureMatcher` prefers exact matching `DMIATRL2_LOCAL_ENGINE` bars and falls back
  *    honestly to `DMIATRL2_CHART_ONLY` for older historical candles, different symbols, or TF mismatches.
  * 3. `AndroidManifest.xml` contains NO `READ_TELEMETRY` permission and NO `com.siam.perpradarscanner` query.
- * 4. `LocalMlHarvestStore` daily UTC CSV headers declare explicit `schemaVersion`, `provenance`,
- *    and `missingFields` columns by name.
  */
 class Stage4StandaloneTest {
 
@@ -144,19 +141,5 @@ class Stage4StandaloneTest {
         assertFalse("READ_TELEMETRY permission must be removed", xml.contains("READ_TELEMETRY"))
         assertFalse("PerpRadarScanner package query must be removed", xml.contains("com.siam.perpradarscanner"))
         assertTrue("INTERNET permission must remain", xml.contains("android.permission.INTERNET"))
-    }
-
-    @Test
-    fun localMlHarvestStore_headersExposeExplicitSchemaProvenanceAndMissingFields() {
-        val dir = Files.createTempDirectory("dmiatrl2_s4_harvest").toFile()
-        try {
-            val store = LocalMlHarvestStore(dir, usableSpaceBytesProvider = { 5_000L * 1_048_576L })
-            assertTrue("schemaVersion" in store.headerCols)
-            assertTrue("provenance" in store.headerCols)
-            assertTrue("missingFields" in store.headerCols)
-            assertEquals("dmiatrl2_harvest_v4_compact", LocalMlHarvestStore.ARCHIVE_SCHEMA_TAG)
-        } finally {
-            dir.deleteRecursively()
-        }
     }
 }

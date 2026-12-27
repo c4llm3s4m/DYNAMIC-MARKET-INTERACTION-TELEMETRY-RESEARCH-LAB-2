@@ -51,7 +51,12 @@ data class TsiSettings(
     val adxThreshold: Double = DEFAULT_ADX_THRESHOLD,
     val zoneAtrMult: Double = DEFAULT_ZONE_ATR_MULT,
     val oiLookback: Int = DEFAULT_OI_LOOKBACK,
-    val mode: TsiCalculationMode = TsiCalculationMode.RESEARCH_SAFE
+    val mode: TsiCalculationMode = TsiCalculationMode.RESEARCH_SAFE,
+    val showThresholds: Boolean = DEFAULT_SHOW_THRESHOLDS,
+    val strongColorHex: String = DEFAULT_STRONG_COLOR_HEX,
+    val modColorHex: String = DEFAULT_MOD_COLOR_HEX,
+    val neutColorHex: String = DEFAULT_NEUT_COLOR_HEX,
+    val deadColorHex: String = DEFAULT_DEAD_COLOR_HEX
 ) {
     fun validated(): TsiSettings = copy(
         targetVolPct = if (targetVolPct.isFinite() && targetVolPct > 0.0) {
@@ -61,7 +66,11 @@ data class TsiSettings(
         adxLen = adxLen.coerceIn(MIN_PERIOD, MAX_ADX_LEN),
         adxThreshold = if (adxThreshold.isFinite()) adxThreshold.coerceIn(1.0, 99.0) else DEFAULT_ADX_THRESHOLD,
         zoneAtrMult = if (zoneAtrMult.isFinite() && zoneAtrMult > 0.0) zoneAtrMult.coerceIn(0.05, 20.0) else DEFAULT_ZONE_ATR_MULT,
-        oiLookback = oiLookback.coerceIn(MIN_PERIOD, MAX_PERIOD)
+        oiLookback = oiLookback.coerceIn(MIN_PERIOD, MAX_PERIOD),
+        strongColorHex = sanitizeColorHex(strongColorHex, DEFAULT_STRONG_COLOR_HEX),
+        modColorHex = sanitizeColorHex(modColorHex, DEFAULT_MOD_COLOR_HEX),
+        neutColorHex = sanitizeColorHex(neutColorHex, DEFAULT_NEUT_COLOR_HEX),
+        deadColorHex = sanitizeColorHex(deadColorHex, DEFAULT_DEAD_COLOR_HEX)
     )
 
     companion object {
@@ -71,6 +80,11 @@ data class TsiSettings(
         const val DEFAULT_ADX_THRESHOLD = 20.0
         const val DEFAULT_ZONE_ATR_MULT = 1.5
         const val DEFAULT_OI_LOOKBACK = 20
+        const val DEFAULT_SHOW_THRESHOLDS = true
+        const val DEFAULT_STRONG_COLOR_HEX = "#16C784"
+        const val DEFAULT_MOD_COLOR_HEX = "#B2FF59"
+        const val DEFAULT_NEUT_COLOR_HEX = "#FFEB3B"
+        const val DEFAULT_DEAD_COLOR_HEX = "#EA3943"
         const val MIN_TARGET_VOL_PCT = 0.05
         const val MAX_TARGET_VOL_PCT = 100.0
         const val MIN_PERIOD = 1

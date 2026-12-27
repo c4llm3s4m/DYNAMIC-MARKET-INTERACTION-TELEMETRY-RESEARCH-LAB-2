@@ -130,7 +130,7 @@ data class HistoricalReconstructionResult(
  * Pure-Kotlin on-demand historical V5 telemetry reconstructor.
  *
  * Guarantees:
- * - Zero Android/UI imports and zero side effects on `LocalRuleEventRecorder` or `LocalMlHarvestStore`.
+ * - Zero Android/UI imports and zero side effects on `LocalRuleEventRecorder`.
  * - Strict future-bar isolation: every input series is filtered to `<= targetBarCloseTimeMs`.
  * - Never substitutes live prices, live mark/index basis, or `0.0` for unavailable historical inputs.
  * - Explicitly tags snapshots [ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED] and surfaces

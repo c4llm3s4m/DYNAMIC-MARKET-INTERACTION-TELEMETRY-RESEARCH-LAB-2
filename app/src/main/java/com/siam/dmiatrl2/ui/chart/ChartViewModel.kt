@@ -21,6 +21,8 @@ import com.siam.dmiatrl2.core.chart.OiAvailabilityStatus
 import com.siam.dmiatrl2.core.chart.OiCoverageState
 import com.siam.dmiatrl2.core.chart.OiSample
 import com.siam.dmiatrl2.core.chart.SqliteChartStore
+import com.siam.dmiatrl2.core.chart.indicators.IndicatorKind
+import com.siam.dmiatrl2.core.chart.indicators.IndicatorSettingsStore
 import com.siam.dmiatrl2.core.chart.indicators.RavvAdxAnchoredVwap
 import com.siam.dmiatrl2.core.chart.indicators.RavvSeriesResult
 import com.siam.dmiatrl2.core.chart.indicators.RavvSettings
@@ -82,6 +84,9 @@ data class ChartUiState(
     val ravvEnabled: Boolean = true,
     val tsiEnabled: Boolean = true,
     val ritEnabled: Boolean = true,
+    val ravvSettings: RavvSettings = RavvSettings(),
+    val tsiSettings: TsiSettings = TsiSettings(),
+    val ritSettings: RawIntensitySettings = RawIntensitySettings(),
     val ravvSeries: RavvSeriesResult? = null,
     val tsiSeries: TsiSeriesResult? = null,
     val ritSeries: RawIntensitySeriesResult? = null,
@@ -107,6 +112,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
 
     private val api = BinanceFuturesClient()
     private val store = SqliteChartStore(application)
+    private val indicatorSettingsStore = IndicatorSettingsStore.fromContext(application)
     private val historyBuffer = TelemetryHistoryBuffer()
     private val hysteresisTracker = StageHysteresisTracker()
     private val reconstructor = HistoricalTelemetryReconstructor(BinanceHistoricalDataSource(api))
@@ -145,13 +151,26 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     private var olderJob: Job? = null
     private var oiJob: Job? = null
     private var indicatorJob: Job? = null
+    private var ravvJob: Job? = null
+    private var tsiJob: Job? = null
+    private var ritJob: Job? = null
     private var localEngineJob: Job? = null
     private var reconstructJob: Job? = null
     private var persistedLookupJob: Job? = null
     private var gapFillJob: Job? = null
     private var olderExhaustedForKey = HashSet<String>()
 
-    private val _uiState = MutableStateFlow(ChartUiState())
+    private val initialIndicatorSettings = indicatorSettingsStore.load()
+    private val _uiState = MutableStateFlow(
+        ChartUiState(
+            ravvEnabled = initialIndicatorSettings.ravv.enabled,
+            tsiEnabled = initialIndicatorSettings.tsi.enabled,
+            ritEnabled = initialIndicatorSettings.rit.enabled,
+            ravvSettings = initialIndicatorSettings.ravv,
+            tsiSettings = initialIndicatorSettings.tsi,
+            ritSettings = initialIndicatorSettings.rit
+        )
+    )
     val uiState: StateFlow<ChartUiState> = _uiState.asStateFlow()
 
     init {
@@ -397,7 +416,7 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
      * 2. Checks persisted SQLite `imported_snapshots` FIRST (preserving original live/archive provenance).
      * 3. Otherwise fetches historical Binance data strictly `<= candle.closeTimeMs` via
      *    [HistoricalTelemetryReconstructor] with zero live leakage and zero side effects on
-     *    `LocalRuleEventRecorder` or `LocalMlHarvestStore`.
+     *    `LocalRuleEventRecorder`.
      */
     fun reconstructTelemetryForSelection(onReady: ((TelemetrySnapshot) -> Unit)? = null) {
         val state = _uiState.value
@@ -661,18 +680,90 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleRavv() {
-        _uiState.update { it.copy(ravvEnabled = !it.ravvEnabled) }
-        recomputeIndicators()
+        val next = _uiState.value.ravvSettings.copy(enabled = !_uiState.value.ravvEnabled).validated()
+        indicatorSettingsStore.saveRavv(next)
+        _uiState.update { it.copy(ravvEnabled = next.enabled, ravvSettings = next) }
+        recomputeSingleIndicator(IndicatorKind.RAVV)
     }
 
     fun toggleTsi() {
-        _uiState.update { it.copy(tsiEnabled = !it.tsiEnabled) }
-        recomputeIndicators()
+        val next = _uiState.value.tsiSettings.copy(enabled = !_uiState.value.tsiEnabled).validated()
+        indicatorSettingsStore.saveTsi(next)
+        _uiState.update { it.copy(tsiEnabled = next.enabled, tsiSettings = next) }
+        recomputeSingleIndicator(IndicatorKind.TSI)
     }
 
     fun toggleRit() {
-        _uiState.update { it.copy(ritEnabled = !it.ritEnabled) }
-        recomputeIndicators()
+        val next = _uiState.value.ritSettings.copy(enabled = !_uiState.value.ritEnabled).validated()
+        indicatorSettingsStore.saveRit(next)
+        _uiState.update { it.copy(ritEnabled = next.enabled, ritSettings = next) }
+        recomputeSingleIndicator(IndicatorKind.RIT)
+    }
+
+    fun updateRavvSettings(settings: RavvSettings) {
+        val prev = _uiState.value.ravvSettings
+        val next = settings.validated()
+        indicatorSettingsStore.saveRavv(next)
+        _uiState.update { it.copy(ravvEnabled = next.enabled, ravvSettings = next) }
+        val inputsChanged = prev.enabled != next.enabled ||
+            prev.adxLen != next.adxLen ||
+            prev.adxThreshold != next.adxThreshold ||
+            prev.showLabels != next.showLabels ||
+            prev.priceSource != next.priceSource ||
+            prev.mult1 != next.mult1 ||
+            prev.mult2 != next.mult2 ||
+            prev.mult3 != next.mult3
+        if (inputsChanged) recomputeSingleIndicator(IndicatorKind.RAVV)
+    }
+
+    fun updateTsiSettings(settings: TsiSettings) {
+        val prev = _uiState.value.tsiSettings
+        val next = settings.validated()
+        indicatorSettingsStore.saveTsi(next)
+        _uiState.update { it.copy(tsiEnabled = next.enabled, tsiSettings = next) }
+        val inputsChanged = prev.enabled != next.enabled ||
+            prev.targetVolPct != next.targetVolPct ||
+            prev.volSource != next.volSource ||
+            prev.valtPeriod != next.valtPeriod ||
+            prev.adxLen != next.adxLen ||
+            prev.adxThreshold != next.adxThreshold ||
+            prev.zoneAtrMult != next.zoneAtrMult ||
+            prev.oiLookback != next.oiLookback ||
+            prev.mode != next.mode
+        if (inputsChanged) recomputeSingleIndicator(IndicatorKind.TSI)
+    }
+
+    fun updateRawIntensitySettings(settings: RawIntensitySettings) {
+        val prev = _uiState.value.ritSettings
+        val next = settings.validated()
+        indicatorSettingsStore.saveRit(next)
+        _uiState.update { it.copy(ritEnabled = next.enabled, ritSettings = next) }
+        val inputsChanged = prev.enabled != next.enabled ||
+            prev.volSource != next.volSource ||
+            prev.valtPeriod != next.valtPeriod ||
+            prev.minIntensityFloor != next.minIntensityFloor ||
+            prev.highIntensityTarget != next.highIntensityTarget ||
+            prev.spikeMultiplier != next.spikeMultiplier ||
+            prev.dropMultiplier != next.dropMultiplier
+        if (inputsChanged) recomputeSingleIndicator(IndicatorKind.RIT)
+    }
+
+    fun resetIndicatorSettings(kind: IndicatorKind) {
+        val restored = indicatorSettingsStore.reset(kind)
+        when (kind) {
+            IndicatorKind.RAVV -> {
+                _uiState.update { it.copy(ravvEnabled = restored.ravv.enabled, ravvSettings = restored.ravv) }
+                recomputeSingleIndicator(IndicatorKind.RAVV)
+            }
+            IndicatorKind.TSI -> {
+                _uiState.update { it.copy(tsiEnabled = restored.tsi.enabled, tsiSettings = restored.tsi) }
+                recomputeSingleIndicator(IndicatorKind.TSI)
+            }
+            IndicatorKind.RIT -> {
+                _uiState.update { it.copy(ritEnabled = restored.rit.enabled, ritSettings = restored.rit) }
+                recomputeSingleIndicator(IndicatorKind.RIT)
+            }
+        }
     }
 
     fun openTelemetryInspector() {
@@ -1197,16 +1288,67 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         val oiStatus = if (cov.symbol == state.symbol && cov.timeframe == state.timeframe) cov.status else OiAvailabilityStatus.UNAVAILABLE
 
         indicatorJob?.cancel()
+        ravvJob?.cancel()
+        tsiJob?.cancel()
+        ritJob?.cancel()
         indicatorJob = viewModelScope.launch {
             val (ravv, tsi, rit) = withContext(Dispatchers.Default) {
                 Triple(
-                    if (state.ravvEnabled) RavvAdxAnchoredVwap.computeSeries(state.symbol, state.timeframe, candles, RavvSettings()) else null,
-                    if (state.tsiEnabled) TsiIndicator.computeSeries(state.symbol, state.timeframe, candles, TsiSettings(), oiMap, liveOi, oiStatus, cov.message) else null,
-                    if (state.ritEnabled) RawIntensityIndicator.computeSeries(state.symbol, state.timeframe, candles, RawIntensitySettings()) else null
+                    if (state.ravvEnabled) RavvAdxAnchoredVwap.computeSeries(state.symbol, state.timeframe, candles, state.ravvSettings) else null,
+                    if (state.tsiEnabled) TsiIndicator.computeSeries(state.symbol, state.timeframe, candles, state.tsiSettings, oiMap, liveOi, oiStatus, cov.message) else null,
+                    if (state.ritEnabled) RawIntensityIndicator.computeSeries(state.symbol, state.timeframe, candles, state.ritSettings) else null
                 )
             }
             if (_uiState.value.symbol == state.symbol && _uiState.value.timeframe == state.timeframe) {
                 _uiState.update { it.copy(ravvSeries = ravv, tsiSeries = tsi, ritSeries = rit) }
+            }
+        }
+    }
+
+    private fun recomputeSingleIndicator(kind: IndicatorKind) {
+        val state = _uiState.value
+        val candles = state.window.allAscending()
+        if (candles.isEmpty()) return
+        when (kind) {
+            IndicatorKind.RAVV -> {
+                ravvJob?.cancel()
+                val settings = state.ravvSettings
+                ravvJob = viewModelScope.launch {
+                    val result = withContext(Dispatchers.Default) {
+                        if (state.ravvEnabled) RavvAdxAnchoredVwap.computeSeries(state.symbol, state.timeframe, candles, settings) else null
+                    }
+                    if (_uiState.value.symbol == state.symbol && _uiState.value.timeframe == state.timeframe && _uiState.value.ravvSettings == settings) {
+                        _uiState.update { it.copy(ravvSeries = result) }
+                    }
+                }
+            }
+            IndicatorKind.TSI -> {
+                tsiJob?.cancel()
+                val settings = state.tsiSettings
+                val cov = state.oiCoverage
+                val oiMap = if (cov.symbol == state.symbol && cov.timeframe == state.timeframe) cov.toAlignedMap() else emptyMap()
+                val liveOi = if (cov.symbol == state.symbol && cov.timeframe == state.timeframe) cov.liveSample else null
+                val oiStatus = if (cov.symbol == state.symbol && cov.timeframe == state.timeframe) cov.status else OiAvailabilityStatus.UNAVAILABLE
+                tsiJob = viewModelScope.launch {
+                    val result = withContext(Dispatchers.Default) {
+                        if (state.tsiEnabled) TsiIndicator.computeSeries(state.symbol, state.timeframe, candles, settings, oiMap, liveOi, oiStatus, cov.message) else null
+                    }
+                    if (_uiState.value.symbol == state.symbol && _uiState.value.timeframe == state.timeframe && _uiState.value.tsiSettings == settings) {
+                        _uiState.update { it.copy(tsiSeries = result) }
+                    }
+                }
+            }
+            IndicatorKind.RIT -> {
+                ritJob?.cancel()
+                val settings = state.ritSettings
+                ritJob = viewModelScope.launch {
+                    val result = withContext(Dispatchers.Default) {
+                        if (state.ritEnabled) RawIntensityIndicator.computeSeries(state.symbol, state.timeframe, candles, settings) else null
+                    }
+                    if (_uiState.value.symbol == state.symbol && _uiState.value.timeframe == state.timeframe && _uiState.value.ritSettings == settings) {
+                        _uiState.update { it.copy(ritSeries = result) }
+                    }
+                }
             }
         }
     }
@@ -1224,6 +1366,9 @@ class ChartViewModel(application: Application) : AndroidViewModel(application) {
         olderJob?.cancel()
         oiJob?.cancel()
         indicatorJob?.cancel()
+        ravvJob?.cancel()
+        tsiJob?.cancel()
+        ritJob?.cancel()
         localEngineJob?.cancel()
         reconstructJob?.cancel()
         persistedLookupJob?.cancel()

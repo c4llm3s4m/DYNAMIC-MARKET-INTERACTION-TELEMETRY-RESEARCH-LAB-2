@@ -16,13 +16,10 @@ import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.nio.file.Files
 
 /**
  * JVM tests for Stage 3:
@@ -233,50 +230,5 @@ class Stage3WorkflowTest {
         assertEquals(6.0, bearOut.directionalReturnPct!!, 1e-6)
         assertEquals(6.0, bearOut.mfePct!!, 1e-6)
         assertEquals(0.0, bearOut.maePct!!, 1e-6)
-    }
-
-    @Test
-    fun mlHarvestStore_enforcesLowSpaceGuardAndRetentionPruning() {
-        val tempDir: File = Files.createTempDirectory("dmiatrl2_harvest_test").toFile()
-        try {
-            val cfg = BoundedRecordingConfig(retentionDays = 7, minFreeSpaceMb = 500L)
-            var fakeFreeBytes = 200L * 1_048_576L // 200 MB (< 500 MB)
-
-            val store = LocalMlHarvestStore(
-                archiveDir = tempDir,
-                config = cfg,
-                usableSpaceBytesProvider = { fakeFreeBytes }
-            )
-            val snap = makeSnap(0, price = 100.0, struct = 72.0)
-
-            // 1. Blocked when free space < minFreeSpaceMb
-            val blocked = store.appendSnapshot(snap)
-            assertTrue(blocked is HarvestAppendResult.BlockedLowSpace)
-            assertEquals(0, store.storageSummary().archiveFileCount)
-            assertTrue(store.storageSummary().writeBlockedByLowSpace)
-
-            // 2. Writes cleanly once space >= minFreeSpaceMb
-            fakeFreeBytes = 2_000L * 1_048_576L
-            val written = store.appendSnapshot(snap)
-            assertTrue(written is HarvestAppendResult.Written)
-            val f = File(tempDir, (written as HarvestAppendResult.Written).fileName)
-            assertTrue(f.exists())
-            val lines = f.readLines(Charsets.UTF_8)
-            assertEquals(2, lines.size)
-            assertTrue(lines[0].contains("observationId,symbol,timeframe"))
-            assertTrue(lines[1].contains("DMIATRL2_LOCAL_ENGINE"))
-
-            // 3. Pruning deletes archives strictly older than retentionDays (7d)
-            val oldDate = "2024-01-01"
-            val oldFile = File(tempDir, "ml_harvest_$oldDate.csv")
-            oldFile.writeText("header\nrow\n")
-            val pruned = store.pruneExpiredArchives(nowMs = snap.capturedAtMs)
-            assertEquals(1, pruned)
-            assertFalse(oldFile.exists())
-            assertTrue(f.exists())
-            assertEquals(1, store.storageSummary().archiveFileCount)
-        } finally {
-            tempDir.deleteRecursively()
-        }
     }
 }

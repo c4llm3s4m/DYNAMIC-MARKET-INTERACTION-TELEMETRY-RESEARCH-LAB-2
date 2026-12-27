@@ -71,7 +71,6 @@ import com.siam.dmiatrl2.core.rules.RuleLogicOp
 import com.siam.dmiatrl2.core.rules.RuleMatchMode
 import com.siam.dmiatrl2.core.rules.TelemetryCategory
 import com.siam.dmiatrl2.core.rules.TelemetryFieldCatalog
-import com.siam.dmiatrl2.core.harvester.LocalMlHarvestStore
 import com.siam.dmiatrl2.core.market.MarketUniverseSelector
 import com.siam.dmiatrl2.core.market.ScanScopeMode
 import java.util.Locale
@@ -88,8 +87,7 @@ private val WarnAmber = Color(0xFFF59E0B)
 
 /**
  * Scanner-equivalent **Rule Studio & Telemetry Harvester** full-screen sheet.
- * Tabs: Rules, Events, Outcomes, ML Harvest (NO PaperBot tab/execution).
- * Exports strictly restricted to TRAJECTORY_EXPORT and ML_HARVEST_EXPORT.
+ * Tabs: Rules, Events, Outcomes (NO PaperBot, NO ML Harvest tab).
  */
 @Composable
 fun RuleStudioSheet(
@@ -99,17 +97,8 @@ fun RuleStudioSheet(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
 
-    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "harvest.csv"
-            viewModel.importHarvestArchiveUri(uri, name)
-        }
-    }
     val trajExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
         if (uri != null) viewModel.exportToUri(AllowedExportType.TRAJECTORY_EXPORT, uri)
-    }
-    val harvestExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
-        if (uri != null) viewModel.exportToUri(AllowedExportType.ML_HARVEST_EXPORT, uri)
     }
 
     Dialog(
@@ -192,13 +181,10 @@ fun RuleStudioSheet(
             when (state.activeTab) {
                 StudioTab.RULES -> RulesTabContent(state, viewModel)
                 StudioTab.EVENTS -> EventsTabContent(state, viewModel)
-                StudioTab.OUTCOMES -> OutcomesTabContent(state, viewModel)
-                StudioTab.ML_HARVEST -> MlHarvestTabContent(
+                StudioTab.OUTCOMES -> OutcomesTabContent(
                     state = state,
                     viewModel = viewModel,
-                    onPickImport = { importLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "application/zip", "*/*")) },
-                    onExportTrajectories = { trajExportLauncher.launch("dmiatrl2_trajectories.csv") },
-                    onExportHarvest = { harvestExportLauncher.launch("dmiatrl2_ml_harvest.csv") }
+                    onExportTrajectories = { trajExportLauncher.launch("dmiatrl2_trajectories.csv") }
                 )
             }
         }
@@ -851,7 +837,11 @@ private fun EventsTabContent(state: RuleStudioUiState, viewModel: RuleStudioView
 }
 
 @Composable
-private fun OutcomesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+private fun OutcomesTabContent(
+    state: RuleStudioUiState,
+    viewModel: RuleStudioViewModel,
+    onExportTrajectories: () -> Unit
+) {
     val filtered = remember(state.outcomes, state.outcomesFilter) {
         ResearchListFilters.filterOutcomes(state.outcomes, state.outcomesFilter)
     }
@@ -860,7 +850,16 @@ private fun OutcomesTabContent(state: RuleStudioUiState, viewModel: RuleStudioVi
             filter = state.outcomesFilter,
             onUpdate = viewModel::updateOutcomesFilter
         )
-        Text("${filtered.size}/${state.outcomes.size} outcome(s)", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("${filtered.size}/${state.outcomes.size} outcome(s)", color = TextSec, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+            OutlinedButton(onClick = onExportTrajectories) {
+                Text(AllowedExportType.TRAJECTORY_EXPORT.label, fontSize = 10.sp, color = AccentCyan)
+            }
+        }
         if (filtered.isEmpty()) {
             Text(
                 if (state.outcomes.isEmpty()) "No outcomes tracked yet. Trigger an enabled local rule via Scan Once or Start."
@@ -1088,71 +1087,6 @@ private fun EvaluationReportDialog(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MlHarvestTabContent(
-    state: RuleStudioUiState,
-    viewModel: RuleStudioViewModel,
-    onPickImport: () -> Unit,
-    onExportTrajectories: () -> Unit,
-    onExportHarvest: () -> Unit
-) {
-    Column(modifier = Modifier.fillMaxSize().padding(10.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, BorderDark), modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Standalone ML Harvest Archive", color = AccentCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    "Local schema: ${LocalMlHarvestStore.ARCHIVE_SCHEMA_TAG} (explicit schemaVersion, provenance & missingFields)",
-                    color = TextPri, fontSize = 10.sp, fontFamily = FontFamily.Monospace
-                )
-                Text(
-                    "Offline .csv/.zip import validates headers by name and tags SCANNER_IMPORTED_ARCHIVE.",
-                    color = TextSec, fontSize = 10.sp
-                )
-                Text("Local & imported snapshots in DB: ${state.totalSnapshotCount}", color = BullGreen, fontSize = 11.sp)
-            }
-        }
-
-        val st = state.storageSummary
-        Surface(shape = RoundedCornerShape(8.dp), color = PanelDark, border = BorderStroke(1.dp, if (st.writeBlockedByLowSpace) BearRed else BorderDark), modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Local Storage & Retention", color = if (st.writeBlockedByLowSpace) BearRed else BullGreen, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    "Daily archives: ${st.archiveFileCount} file(s) (${st.archiveTotalBytes / 1024} KB) · Research DB: ${st.sqliteDbBytes / 1024} KB",
-                    color = TextPri, fontSize = 10.sp, fontFamily = FontFamily.Monospace
-                )
-                Text(
-                    "Free space: ${st.freeSpaceMb} MB (guard min ${st.minFreeSpaceMb} MB) · Retention: ${st.retentionDays}d" +
-                        (st.oldestUtcDate?.let { " · Oldest: $it" } ?: ""),
-                    color = if (st.writeBlockedByLowSpace) BearRed else TextSec,
-                    fontSize = 10.sp, fontFamily = FontFamily.Monospace
-                )
-                if (st.writeBlockedByLowSpace) {
-                    Text("Low free space — new ML Harvest writes are paused until space is freed.", color = BearRed, fontSize = 10.sp)
-                }
-                OutlinedButton(onClick = { viewModel.pruneOldData() }) {
-                    Text("Prune Old Data (>${st.retentionDays}d)", fontSize = 11.sp, color = WarnAmber)
-                }
-            }
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = onPickImport) { Text("Import CSV / ZIP", fontSize = 11.sp) }
-        }
-
-        HorizontalDivider(color = BorderDark)
-        Text("Permitted Exports (STRICTLY RESTRICTED)", color = WarnAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-        Text("Only Trajectory Export and ML Harvest Export are allowed in DMIATRL2.", color = TextSec, fontSize = 10.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onExportTrajectories) {
-                Text(AllowedExportType.TRAJECTORY_EXPORT.label, fontSize = 11.sp, color = AccentCyan)
-            }
-            OutlinedButton(onClick = onExportHarvest) {
-                Text(AllowedExportType.ML_HARVEST_EXPORT.label, fontSize = 11.sp, color = BullGreen)
             }
         }
     }

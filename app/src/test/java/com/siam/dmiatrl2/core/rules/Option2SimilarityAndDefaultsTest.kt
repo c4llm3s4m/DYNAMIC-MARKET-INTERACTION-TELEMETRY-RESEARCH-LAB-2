@@ -3,7 +3,6 @@ package com.siam.dmiatrl2.core.rules
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.harvester.BoundedRecordingConfig
 import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
-import com.siam.dmiatrl2.core.harvester.RestrictedExporter
 import com.siam.dmiatrl2.core.telemetry.ObservationProvenance
 import com.siam.dmiatrl2.core.telemetry.TelemetryAvailability
 import com.siam.dmiatrl2.core.telemetry.TelemetrySnapshot
@@ -12,7 +11,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.ByteArrayOutputStream
 
 class Option2SimilarityAndDefaultsTest {
 
@@ -136,27 +134,13 @@ class Option2SimilarityAndDefaultsTest {
     }
 
     @Test
-    fun legacyRuleJsonDecodesWithExactDefaultAndStreamingExportMatches() {
+    fun legacyRuleJsonDecodesWithExactDefaultAndAdaptivePriceFormats() {
         val legacyJson = """
             {"schemaVersion":1,"id":"leg-1","name":"Legacy","revision":1,"enabled":false,"direction":"NEUTRAL","groups":[]}
         """.trimIndent()
         val decoded = RuleJsonCodec.decode(legacyJson).getOrThrow()
         assertEquals(RuleMatchMode.EXACT, decoded.matchMode)
         assertEquals(80, decoded.minMatchPct)
-
-        val rows = listOf(
-            snap("BTCUSDT", "15m", 1000L, mapOf("LIVE_PRICE" to 50_000.0)),
-            snap("ESPORTSUSDT", "5m", 2000L, mapOf("LIVE_PRICE" to 0.008123))
-        )
-        val baos = ByteArrayOutputStream()
-        val count = RestrictedExporter.exportMlHarvestSnapshotsStreaming(baos) { emit ->
-            rows.forEach(emit)
-        }
-        assertEquals(2, count)
-        val lines = baos.toString(Charsets.UTF_8.name()).trim().lines()
-        assertEquals(3, lines.size)
-        assertTrue(lines[1].contains("BTCUSDT"))
-        assertTrue(lines[2].contains("ESPORTSUSDT"))
 
         // Adaptive price formatting preserves sub-dollar precision
         assertEquals("0.008123", formatAdaptivePrice(0.008123))

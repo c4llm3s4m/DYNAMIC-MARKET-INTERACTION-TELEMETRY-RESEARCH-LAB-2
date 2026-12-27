@@ -39,14 +39,22 @@ data class RawIntensitySettings(
     val minIntensityFloor: Double = DEFAULT_MIN_INTENSITY_FLOOR,
     val highIntensityTarget: Double = DEFAULT_HIGH_INTENSITY_TARGET,
     val spikeMultiplier: Double = DEFAULT_SPIKE_MULTIPLIER,
-    val dropMultiplier: Double = DEFAULT_DROP_MULTIPLIER
+    val dropMultiplier: Double = DEFAULT_DROP_MULTIPLIER,
+    val showMaLine: Boolean = DEFAULT_SHOW_MA_LINE,
+    val showThresholds: Boolean = DEFAULT_SHOW_THRESHOLDS,
+    val riseColorHex: String = DEFAULT_RISE_COLOR_HEX,
+    val fallColorHex: String = DEFAULT_FALL_COLOR_HEX,
+    val maColorHex: String = DEFAULT_MA_COLOR_HEX
 ) {
     fun validated(): RawIntensitySettings = copy(
         valtPeriod = valtPeriod.coerceIn(MIN_PERIOD, MAX_PERIOD),
         minIntensityFloor = if (minIntensityFloor.isFinite()) minIntensityFloor.coerceIn(0.0, MAX_PCT) else DEFAULT_MIN_INTENSITY_FLOOR,
         highIntensityTarget = if (highIntensityTarget.isFinite() && highIntensityTarget > 0.0) highIntensityTarget.coerceIn(MIN_POSITIVE_PCT, MAX_PCT) else DEFAULT_HIGH_INTENSITY_TARGET,
         spikeMultiplier = if (spikeMultiplier.isFinite() && spikeMultiplier > 0.0) spikeMultiplier.coerceIn(MIN_SPIKE_MULT, MAX_MULT) else DEFAULT_SPIKE_MULTIPLIER,
-        dropMultiplier = if (dropMultiplier.isFinite()) dropMultiplier.coerceIn(0.0, MAX_DROP_MULT) else DEFAULT_DROP_MULTIPLIER
+        dropMultiplier = if (dropMultiplier.isFinite()) dropMultiplier.coerceIn(0.0, MAX_DROP_MULT) else DEFAULT_DROP_MULTIPLIER,
+        riseColorHex = sanitizeColorHex(riseColorHex, DEFAULT_RISE_COLOR_HEX),
+        fallColorHex = sanitizeColorHex(fallColorHex, DEFAULT_FALL_COLOR_HEX),
+        maColorHex = sanitizeColorHex(maColorHex, DEFAULT_MA_COLOR_HEX)
     )
 
     companion object {
@@ -55,6 +63,11 @@ data class RawIntensitySettings(
         const val DEFAULT_HIGH_INTENSITY_TARGET = 2.0
         const val DEFAULT_SPIKE_MULTIPLIER = 1.8
         const val DEFAULT_DROP_MULTIPLIER = 0.5
+        const val DEFAULT_SHOW_MA_LINE = true
+        const val DEFAULT_SHOW_THRESHOLDS = true
+        const val DEFAULT_RISE_COLOR_HEX = "#16C784"
+        const val DEFAULT_FALL_COLOR_HEX = "#EA3943"
+        const val DEFAULT_MA_COLOR_HEX = "#38BDF8"
         const val MIN_PERIOD = 1
         const val MAX_PERIOD = 200
         const val MIN_POSITIVE_PCT = 0.05

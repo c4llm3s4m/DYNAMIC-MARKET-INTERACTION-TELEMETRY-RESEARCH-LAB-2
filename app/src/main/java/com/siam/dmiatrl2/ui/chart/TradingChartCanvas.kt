@@ -40,9 +40,12 @@ import com.siam.dmiatrl2.core.chart.indicators.RavvBarOutput
 import com.siam.dmiatrl2.core.chart.indicators.RavvCandleColor
 import com.siam.dmiatrl2.core.chart.indicators.RavvLabelKind
 import com.siam.dmiatrl2.core.chart.indicators.RavvSeriesResult
+import com.siam.dmiatrl2.core.chart.indicators.RavvSettings
 import com.siam.dmiatrl2.core.chart.indicators.RawIntensitySeriesResult
 import com.siam.dmiatrl2.core.chart.indicators.RawIntensitySettings
 import com.siam.dmiatrl2.core.chart.indicators.TsiSeriesResult
+import com.siam.dmiatrl2.core.chart.indicators.TsiSettings
+import com.siam.dmiatrl2.core.chart.indicators.parseColorHexToArgb
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -64,28 +67,12 @@ private object ChartColors {
     val VolBear = Color(0x66EA3943)
     val Cyan = Color(0xFF00E6FF)
     val GrayLowAdx = Color(0x88787B86)
-    val Vwap = Color(0xFFFFFFFF)
-    val U1 = Color(0xB3FFAA00)
-    val U2 = Color(0xE6FF5500)
-    val U3 = Color(0xFFFF0000)
-    val L1 = Color(0xB300FFAA)
-    val L2 = Color(0xE600E6FF)
-    val L3 = Color(0xFF0055FF)
-    val CloudUp = Color(0x22FF0000)
-    val CloudLo = Color(0x220055FF)
     val CrosshairLine = Color(0xCC94A3B8)
     val CrosshairPillBg = Color(0xFF334155)
     val CrosshairPillText = Color(0xFFFFFFFF)
     val Selection = Color(0xFF38BDF8)
     val RangeFill = Color(0x2238BDF8)
     val PendingAmber = Color(0xFFF59E0B)
-    val RitSma = Color(0xFF38BDF8)
-    val RitRise = Color(0xFF16C784)
-    val RitFall = Color(0xFFEA3943)
-    val TsiStrong = Color(0xFF16C784)
-    val TsiMod = Color(0xFFB2FF59)
-    val TsiNeut = Color(0xFFFFEB3B)
-    val TsiDead = Color(0xFFEA3943)
 }
 
 private const val CROSSHAIR_LONG_PRESS_MS = 200L
@@ -113,6 +100,9 @@ fun TradingChartCanvas(
     showRavv: Boolean,
     showTsi: Boolean,
     showRit: Boolean,
+    ravvSettings: RavvSettings = RavvSettings(),
+    tsiSettings: TsiSettings = TsiSettings(),
+    ritSettings: RawIntensitySettings = RawIntensitySettings(),
     onCandleTap: (Int) -> Unit,
     onPriceLevelTap: (Double, Int?) -> Unit,
     onCrosshairChanged: (Long?, Double?) -> Unit,
@@ -458,7 +448,7 @@ fun TradingChartCanvas(
             if (showRavv && ravvSeries != null && ravvSeries.bars.isNotEmpty()) {
                 val safeLast = minOf(lastVisibleIdx, ravvSeries.bars.lastIndex)
                 if (safeLast >= firstVisibleIdx) {
-                    drawRavvOverlay(ravvSeries.bars, firstVisibleIdx, safeLast, ::xForIndex, ::yForPrice, textMeasurer, labelStyle)
+                    drawRavvOverlay(ravvSeries.bars, firstVisibleIdx, safeLast, ravvSettings, ::xForIndex, ::yForPrice, textMeasurer, labelStyle)
                 }
             }
 
@@ -468,7 +458,7 @@ fun TradingChartCanvas(
                 val c = candles[i]
                 val x = xForIndex(i)
                 val isBull = c.close >= c.open
-                val ravvColor = if (showRavv && ravvSeries != null && i < ravvSeries.bars.size) {
+                val ravvColor = if (showRavv && ravvSettings.showCandleColors && ravvSeries != null && i < ravvSeries.bars.size) {
                     ravvSeries.bars[i].candleColor
                 } else null
                 val col = when (ravvColor) {
@@ -562,7 +552,7 @@ fun TradingChartCanvas(
         if (showTsi) {
             val tsiH = usableH * subFrac
             clipRect(left = 0f, top = curSubTop, right = totalW, bottom = curSubTop + tsiH) {
-                drawTsiPane(tsiSeries, firstVisibleIdx, lastVisibleIdx, curSubTop, tsiH, plotW, ::xForIndex, textMeasurer, axisStyle)
+                drawTsiPane(tsiSeries, tsiSettings, firstVisibleIdx, lastVisibleIdx, curSubTop, tsiH, plotW, ::xForIndex, textMeasurer, axisStyle)
             }
             curSubTop += tsiH
         }
@@ -571,7 +561,7 @@ fun TradingChartCanvas(
         if (showRit) {
             val ritH = usableH * subFrac
             clipRect(left = 0f, top = curSubTop, right = totalW, bottom = curSubTop + ritH) {
-                drawRitPane(ritSeries, firstVisibleIdx, lastVisibleIdx, curSubTop, ritH, plotW, ::xForIndex, textMeasurer, axisStyle)
+                drawRitPane(ritSeries, ritSettings, firstVisibleIdx, lastVisibleIdx, curSubTop, ritH, plotW, ::xForIndex, textMeasurer, axisStyle)
             }
         }
 
@@ -651,40 +641,48 @@ fun TradingChartCanvas(
     }
 }
 
+private fun hexColor(hex: String, fallbackArgb: Long): Color =
+    Color(parseColorHexToArgb(hex, fallbackArgb))
+
 private fun DrawScope.drawRavvOverlay(
     bars: List<RavvBarOutput>,
     start: Int,
     end: Int,
+    settings: RavvSettings,
     xForIndex: (Int) -> Float,
     yForPrice: (Double) -> Float,
     textMeasurer: androidx.compose.ui.text.TextMeasurer,
     labelStyle: TextStyle
 ) {
-    var i = start
-    while (i < end) {
-        val a = bars[i]
-        val b = bars[i + 1]
-        if (!b.hasGapBreakBefore && a.upper1 != null && a.upper3 != null && b.upper1 != null && b.upper3 != null) {
-            val p = Path().apply {
-                moveTo(xForIndex(i), yForPrice(a.upper1))
-                lineTo(xForIndex(i + 1), yForPrice(b.upper1))
-                lineTo(xForIndex(i + 1), yForPrice(b.upper3))
-                lineTo(xForIndex(i), yForPrice(a.upper3))
-                close()
+    if (settings.showClouds) {
+        val cloudUpColor = hexColor(settings.u3ColorHex, 0xFFFF0000L).copy(alpha = 0.13f)
+        val cloudLoColor = hexColor(settings.l3ColorHex, 0xFF0055FFL).copy(alpha = 0.13f)
+        var i = start
+        while (i < end) {
+            val a = bars[i]
+            val b = bars[i + 1]
+            if (!b.hasGapBreakBefore && a.upper1 != null && a.upper3 != null && b.upper1 != null && b.upper3 != null) {
+                val p = Path().apply {
+                    moveTo(xForIndex(i), yForPrice(a.upper1))
+                    lineTo(xForIndex(i + 1), yForPrice(b.upper1))
+                    lineTo(xForIndex(i + 1), yForPrice(b.upper3))
+                    lineTo(xForIndex(i), yForPrice(a.upper3))
+                    close()
+                }
+                drawPath(p, cloudUpColor)
             }
-            drawPath(p, ChartColors.CloudUp)
-        }
-        if (!b.hasGapBreakBefore && a.lower1 != null && a.lower3 != null && b.lower1 != null && b.lower3 != null) {
-            val p = Path().apply {
-                moveTo(xForIndex(i), yForPrice(a.lower1))
-                lineTo(xForIndex(i + 1), yForPrice(b.lower1))
-                lineTo(xForIndex(i + 1), yForPrice(b.lower3))
-                lineTo(xForIndex(i), yForPrice(a.lower3))
-                close()
+            if (!b.hasGapBreakBefore && a.lower1 != null && a.lower3 != null && b.lower1 != null && b.lower3 != null) {
+                val p = Path().apply {
+                    moveTo(xForIndex(i), yForPrice(a.lower1))
+                    lineTo(xForIndex(i + 1), yForPrice(b.lower1))
+                    lineTo(xForIndex(i + 1), yForPrice(b.lower3))
+                    lineTo(xForIndex(i), yForPrice(a.lower3))
+                    close()
+                }
+                drawPath(p, cloudLoColor)
             }
-            drawPath(p, ChartColors.CloudLo)
+            i++
         }
-        i++
     }
 
     fun plotLine(color: Color, stroke: Float, getter: (RavvBarOutput) -> Double?) {
@@ -708,28 +706,33 @@ private fun DrawScope.drawRavvOverlay(
         drawPath(path, color, style = Stroke(width = stroke))
     }
 
-    plotLine(ChartColors.Vwap, 2.2f) { it.vwap }
-    plotLine(ChartColors.U1, 1.2f) { it.upper1 }
-    plotLine(ChartColors.U2, 1.4f) { it.upper2 }
-    plotLine(ChartColors.U3, 1.4f) { it.upper3 }
-    plotLine(ChartColors.L1, 1.2f) { it.lower1 }
-    plotLine(ChartColors.L2, 1.4f) { it.lower2 }
-    plotLine(ChartColors.L3, 1.4f) { it.lower3 }
+    plotLine(hexColor(settings.vwapColorHex, 0xFFFFFFFFL), 2.2f) { it.vwap }
+    if (settings.showBands) {
+        plotLine(hexColor(settings.u1ColorHex, 0xB3FFAA00L), 1.2f) { it.upper1 }
+        plotLine(hexColor(settings.u2ColorHex, 0xE6FF5500L), 1.4f) { it.upper2 }
+        plotLine(hexColor(settings.u3ColorHex, 0xFFFF0000L), 1.4f) { it.upper3 }
+        plotLine(hexColor(settings.l1ColorHex, 0xB300FFAAL), 1.2f) { it.lower1 }
+        plotLine(hexColor(settings.l2ColorHex, 0xE600E6FFL), 1.4f) { it.lower2 }
+        plotLine(hexColor(settings.l3ColorHex, 0xFF0055FFL), 1.4f) { it.lower3 }
+    }
 
-    for (idx in start..end) {
-        val lbl = bars[idx].label ?: continue
-        val tag = if (lbl == RavvLabelKind.TREND_START) "START" else "END"
-        val bg = if (lbl == RavvLabelKind.TREND_START) ChartColors.Bull else ChartColors.Bear
-        val res = textMeasurer.measure(tag, labelStyle)
-        val x = xForIndex(idx) - res.size.width / 2f
-        val y = (yForPrice(bars[idx].high) - res.size.height - 6f).coerceAtLeast(2f)
-        drawRect(bg.copy(alpha = 0.85f), Offset(x - 3f, y - 2f), Size(res.size.width + 6f, res.size.height + 4f))
-        drawText(res, topLeft = Offset(x, y))
+    if (settings.showLabels) {
+        for (idx in start..end) {
+            val lbl = bars[idx].label ?: continue
+            val tag = if (lbl == RavvLabelKind.TREND_START) "START" else "END"
+            val bg = if (lbl == RavvLabelKind.TREND_START) ChartColors.Bull else ChartColors.Bear
+            val res = textMeasurer.measure(tag, labelStyle)
+            val x = xForIndex(idx) - res.size.width / 2f
+            val y = (yForPrice(bars[idx].high) - res.size.height - 6f).coerceAtLeast(2f)
+            drawRect(bg.copy(alpha = 0.85f), Offset(x - 3f, y - 2f), Size(res.size.width + 6f, res.size.height + 4f))
+            drawText(res, topLeft = Offset(x, y))
+        }
     }
 }
 
 private fun DrawScope.drawTsiPane(
     series: TsiSeriesResult?,
+    settings: TsiSettings,
     start: Int,
     end: Int,
     top: Float,
@@ -745,11 +748,18 @@ private fun DrawScope.drawTsiPane(
     if (series == null || series.bars.isEmpty()) return
 
     fun yForTsi(v: Double): Float = top + 14f + (((100.0 - v.coerceIn(0.0, 100.0)) / 100.0) * (height - 18f)).toFloat()
-    for (lvl in listOf(40.0, 60.0, 80.0)) {
-        val y = yForTsi(lvl)
-        drawLine(ChartColors.Grid, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
-        drawText(textMeasurer.measure(lvl.toInt().toString(), axisStyle), topLeft = Offset(plotW + 4f, y - 6f))
+    if (settings.showThresholds) {
+        for (lvl in listOf(40.0, 60.0, 80.0)) {
+            val y = yForTsi(lvl)
+            drawLine(ChartColors.Grid, Offset(0f, y), Offset(plotW, y), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
+            drawText(textMeasurer.measure(lvl.toInt().toString(), axisStyle), topLeft = Offset(plotW + 4f, y - 6f))
+        }
     }
+
+    val strongCol = hexColor(settings.strongColorHex, 0xFF16C784L)
+    val modCol = hexColor(settings.modColorHex, 0xFFB2FF59L)
+    val neutCol = hexColor(settings.neutColorHex, 0xFFFFEB3BL)
+    val deadCol = hexColor(settings.deadColorHex, 0xFFEA3943L)
 
     var idx = max(start, 0)
     val safeEnd = min(end, series.bars.lastIndex)
@@ -758,10 +768,10 @@ private fun DrawScope.drawTsiPane(
         val b = series.bars[idx + 1]
         if (!b.hasGapBreakBefore && a.tsi != null && b.tsi != null) {
             val col = when {
-                b.tsi >= 80.0 -> ChartColors.TsiStrong
-                b.tsi >= 60.0 -> ChartColors.TsiMod
-                b.tsi >= 40.0 -> ChartColors.TsiNeut
-                else -> ChartColors.TsiDead
+                b.tsi >= 80.0 -> strongCol
+                b.tsi >= 60.0 -> modCol
+                b.tsi >= 40.0 -> neutCol
+                else -> deadCol
             }
             drawLine(col, Offset(xForIndex(idx), yForTsi(a.tsi)), Offset(xForIndex(idx + 1), yForTsi(b.tsi)), strokeWidth = 2.2f)
         }
@@ -771,6 +781,7 @@ private fun DrawScope.drawTsiPane(
 
 private fun DrawScope.drawRitPane(
     series: RawIntensitySeriesResult?,
+    settings: RawIntensitySettings,
     start: Int,
     end: Int,
     top: Float,
@@ -791,9 +802,15 @@ private fun DrawScope.drawRitPane(
     }
     fun yForRit(v: Double): Float = top + 14f + (((maxV - v.coerceIn(0.0, maxV)) / maxV) * (height - 18f)).toFloat()
 
-    val floorY = yForRit(series.settings.minIntensityFloor)
-    drawLine(ChartColors.PendingAmber.copy(alpha = 0.5f), Offset(0f, floorY), Offset(plotW, floorY), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
+    if (settings.showThresholds) {
+        val floorY = yForRit(series.settings.minIntensityFloor)
+        drawLine(ChartColors.PendingAmber.copy(alpha = 0.5f), Offset(0f, floorY), Offset(plotW, floorY), strokeWidth = 1f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f)))
+    }
     drawText(textMeasurer.measure(String.format(Locale.US, "%.1f%%", maxV), axisStyle), topLeft = Offset(plotW + 4f, top + 12f))
+
+    val riseCol = hexColor(settings.riseColorHex, 0xFF16C784L)
+    val fallCol = hexColor(settings.fallColorHex, 0xFFEA3943L)
+    val maCol = hexColor(settings.maColorHex, 0xFF38BDF8L)
 
     val smaPath = Path()
     var started = false
@@ -801,24 +818,28 @@ private fun DrawScope.drawRitPane(
         val b = series.bars[i]
         val x = xForIndex(i)
         b.rawMovePct?.let { rm ->
-            val col = if (b.isRising) ChartColors.RitRise else ChartColors.RitFall
+            val col = if (b.isRising) riseCol else fallCol
             drawLine(col.copy(alpha = 0.75f), Offset(x, yForRit(0.0) - 4f), Offset(x, yForRit(rm)), strokeWidth = 2.4f)
             if (b.isSpike) drawCircle(ChartColors.Cyan, radius = 3.5f, center = Offset(x, yForRit(rm)))
         }
-        val sma = b.yardstickSma
-        if (sma == null || b.hasGapBreakBefore) {
-            started = false
-        } else {
-            val pt = Offset(x, yForRit(sma))
-            if (!started) {
-                smaPath.moveTo(pt.x, pt.y)
-                started = true
+        if (settings.showMaLine) {
+            val sma = b.yardstickSma
+            if (sma == null || b.hasGapBreakBefore) {
+                started = false
             } else {
-                smaPath.lineTo(pt.x, pt.y)
+                val pt = Offset(x, yForRit(sma))
+                if (!started) {
+                    smaPath.moveTo(pt.x, pt.y)
+                    started = true
+                } else {
+                    smaPath.lineTo(pt.x, pt.y)
+                }
             }
         }
     }
-    drawPath(smaPath, ChartColors.RitSma, style = Stroke(width = 1.6f))
+    if (settings.showMaLine) {
+        drawPath(smaPath, maCol, style = Stroke(width = 1.6f))
+    }
 }
 
 internal fun formatPriceShort(price: Double, precision: Int): String {

@@ -31,13 +31,13 @@ enum class OutcomeStatus(val label: String) {
 }
 
 /**
- * Strictly restricted export types permitted in DMIATRL2.
- * General copy/share/event/outcome CSV exports are intentionally excluded.
+ * Export types currently permitted in DMIATRL2.
+ * ML Harvest export was removed in Batch A; Scanner-parity rule performance
+ * and trajectory exports replace this in Batch C.
  */
 @Serializable
 enum class AllowedExportType(val label: String) {
-    TRAJECTORY_EXPORT("Trajectory Export"),
-    ML_HARVEST_EXPORT("ML Harvest Export")
+    TRAJECTORY_EXPORT("Trajectory Export")
 }
 
 /**

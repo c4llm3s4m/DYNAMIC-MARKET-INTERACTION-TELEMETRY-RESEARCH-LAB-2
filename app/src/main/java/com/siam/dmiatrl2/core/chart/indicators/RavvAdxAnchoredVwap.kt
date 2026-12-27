@@ -51,14 +51,31 @@ data class RavvSettings(
     val priceSource: RavvPriceSource = RavvPriceSource.HLC3,
     val mult1: Double = DEFAULT_MULT_1,
     val mult2: Double = DEFAULT_MULT_2,
-    val mult3: Double = DEFAULT_MULT_3
+    val mult3: Double = DEFAULT_MULT_3,
+    val showBands: Boolean = DEFAULT_SHOW_BANDS,
+    val showClouds: Boolean = DEFAULT_SHOW_CLOUDS,
+    val showCandleColors: Boolean = DEFAULT_SHOW_CANDLE_COLORS,
+    val vwapColorHex: String = DEFAULT_VWAP_COLOR_HEX,
+    val u1ColorHex: String = DEFAULT_U1_COLOR_HEX,
+    val u2ColorHex: String = DEFAULT_U2_COLOR_HEX,
+    val u3ColorHex: String = DEFAULT_U3_COLOR_HEX,
+    val l1ColorHex: String = DEFAULT_L1_COLOR_HEX,
+    val l2ColorHex: String = DEFAULT_L2_COLOR_HEX,
+    val l3ColorHex: String = DEFAULT_L3_COLOR_HEX
 ) {
     fun validated(): RavvSettings = copy(
         adxLen = adxLen.coerceIn(MIN_ADX_LEN, MAX_ADX_LEN),
         adxThreshold = adxThreshold.coerceIn(MIN_ADX_THRESHOLD, MAX_ADX_THRESHOLD),
         mult1 = if (mult1.isFinite() && mult1 > 0.0) mult1.coerceAtMost(MAX_MULT) else DEFAULT_MULT_1,
         mult2 = if (mult2.isFinite() && mult2 > 0.0) mult2.coerceAtMost(MAX_MULT) else DEFAULT_MULT_2,
-        mult3 = if (mult3.isFinite() && mult3 > 0.0) mult3.coerceAtMost(MAX_MULT) else DEFAULT_MULT_3
+        mult3 = if (mult3.isFinite() && mult3 > 0.0) mult3.coerceAtMost(MAX_MULT) else DEFAULT_MULT_3,
+        vwapColorHex = sanitizeColorHex(vwapColorHex, DEFAULT_VWAP_COLOR_HEX),
+        u1ColorHex = sanitizeColorHex(u1ColorHex, DEFAULT_U1_COLOR_HEX),
+        u2ColorHex = sanitizeColorHex(u2ColorHex, DEFAULT_U2_COLOR_HEX),
+        u3ColorHex = sanitizeColorHex(u3ColorHex, DEFAULT_U3_COLOR_HEX),
+        l1ColorHex = sanitizeColorHex(l1ColorHex, DEFAULT_L1_COLOR_HEX),
+        l2ColorHex = sanitizeColorHex(l2ColorHex, DEFAULT_L2_COLOR_HEX),
+        l3ColorHex = sanitizeColorHex(l3ColorHex, DEFAULT_L3_COLOR_HEX)
     )
 
     companion object {
@@ -68,6 +85,16 @@ data class RavvSettings(
         const val DEFAULT_MULT_1 = 1.0
         const val DEFAULT_MULT_2 = 1.618
         const val DEFAULT_MULT_3 = 2.618
+        const val DEFAULT_SHOW_BANDS = true
+        const val DEFAULT_SHOW_CLOUDS = true
+        const val DEFAULT_SHOW_CANDLE_COLORS = true
+        const val DEFAULT_VWAP_COLOR_HEX = "#FFFFFF"
+        const val DEFAULT_U1_COLOR_HEX = "#B3FFAA00"
+        const val DEFAULT_U2_COLOR_HEX = "#E6FF5500"
+        const val DEFAULT_U3_COLOR_HEX = "#FFFF0000"
+        const val DEFAULT_L1_COLOR_HEX = "#B300FFAA"
+        const val DEFAULT_L2_COLOR_HEX = "#E600E6FF"
+        const val DEFAULT_L3_COLOR_HEX = "#FF0055FF"
         const val MIN_ADX_LEN = 1
         const val MAX_ADX_LEN = 100
         const val MIN_ADX_THRESHOLD = 1

@@ -1,10 +1,10 @@
 # PerpRadarScanner `TelemetryProvider` IPC Contract (RETIRED — Historical Reference)
 
-> **STATUS: RETIRED AS OF STAGE 4**
-> DMIATRL2 is now a **100% standalone** Android research workbench powered by its own ported pure-Kotlin V5 engine pipeline (`core.engine`), `LocalMarketScheduler`, `LocalRuleEventRecorder`, and `LocalMlHarvestStore`.
+> **STATUS: RETIRED AS OF STAGE 4 (ML Harvest importer/writer also removed in Batch A)**
+> DMIATRL2 is a **100% standalone** Android research workbench powered by its own ported pure-Kotlin V5 engine pipeline (`core.engine`), `LocalMarketScheduler`, and `LocalRuleEventRecorder`.
 > - `com.siam.perpradarscanner.permission.READ_TELEMETRY` and `<queries>` entries were removed from `app/src/main/AndroidManifest.xml`.
 > - All live IPC clients/DTOs (`ScannerIpcContract.kt`, `ScannerTelemetryClient.kt`, `ScannerIpcDtos.kt`, `ProviderHealthMapper.kt`) were removed.
-> - Only offline header-validated `.csv` / `.zip` archive import (`StreamingMlHarvestImporter`, tagging `SCANNER_IMPORTED_ARCHIVE`) is retained so historical PerpRadar ML Harvest v4 archives remain readable forever.
+> - `LocalMlHarvestStore`, `StreamingMlHarvestImporter`, and `MlHarvestArchiveImporter` were removed in Batch A (`CsvLineParser.kt` retains the standalone RFC-4180 CSV line tokenizer). Existing `SCANNER_IMPORTED_ARCHIVE` / `SCANNER_IPC_LIVE` enum values remain solely for backward-compatible deserialization of historical SQLite rows.
 >
 > **Original read-only contract (preserved for historical reference):**
 > - `app/src/main/java/com/siam/perpradarscanner/telemetry/TelemetryProvider.kt`
