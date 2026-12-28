@@ -2,8 +2,11 @@ package com.siam.dmiatrl2.core.harvester
 
 import android.content.Context
 import com.siam.dmiatrl2.core.chart.BinanceFuturesClient
+import com.siam.dmiatrl2.core.chart.CandleWindowMerger
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.chart.SqliteChartStore
+import com.siam.dmiatrl2.core.engine.BinanceHistoricalDataSource
+import com.siam.dmiatrl2.core.engine.HistoricalTelemetryReconstructor
 import com.siam.dmiatrl2.core.engine.PersistedEngineState
 import com.siam.dmiatrl2.core.engine.StageHysteresisTracker
 import com.siam.dmiatrl2.core.engine.TelemetryHistoryBuffer
@@ -53,6 +56,9 @@ class LocalScannerRuntime(context: Context) {
     private val scannerPrefs = ScannerPreferencesStore.fromContext(appContext)
     private val initialPrefs = scannerPrefs.load()
     private val binanceApi = BinanceFuturesClient()
+    private val historicalReconstructor = HistoricalTelemetryReconstructor(
+        dataSource = BinanceHistoricalDataSource(binanceApi)
+    )
     private val historyBuffer = TelemetryHistoryBuffer()
     private val hysteresisTracker = StageHysteresisTracker()
     private val eventRecorder = LocalRuleEventRecorder(initialPrefs.recordingConfig)
@@ -173,8 +179,11 @@ class LocalScannerRuntime(context: Context) {
                     }
                 )
             }
-            if (refreshedOutcomes.any { it.status == OutcomeStatus.PENDING && it.expiresAtMs <= nowMs }) {
-                scope.launch { catchUpOverdueOutcomes(nowMs) }
+            scope.launch {
+                if (refreshedOutcomes.any { it.status == OutcomeStatus.PENDING && it.expiresAtMs <= nowMs }) {
+                    catchUpOverdueOutcomes(nowMs)
+                }
+                backfillRecentIncompleteEvents(nowMs)
             }
         }
     }
@@ -436,7 +445,27 @@ class LocalScannerRuntime(context: Context) {
     private suspend fun handleLocalSnapshot(snapshot: TelemetrySnapshot, deferUiReload: Boolean) {
         val enabledRules = _state.value.rules.filter { it.enabled }
         val step = eventRecorder.onSnapshot(snapshot, enabledRules)
-        val skippedEv = if (step.updatedEvents.isNotEmpty()) researchStore.upsertEvents(step.updatedEvents) else 0
+        val enrichedEvents = if (step.updatedEvents.isNotEmpty()) {
+            step.updatedEvents.map { ev ->
+                val actualPre = ev.points.count { it.role == TrajectoryRole.PRE }
+                if (actualPre < ev.targetPrePoints && ev.triggerTimestampMs > 0L) {
+                    val priorSnaps = runCatching {
+                        researchStore.loadPriorSnapshotsBefore(
+                            symbol = ev.symbol,
+                            timeframe = ev.timeframe.apiValue,
+                            beforeBarCloseMs = ev.triggerTimestampMs,
+                            limit = ev.targetPrePoints
+                        )
+                    }.getOrDefault(emptyList())
+                    val merged = TrajectoryBackfillHelper.backfillPrePoints(ev, priorSnaps)
+                    if (merged.points.size > ev.points.size) {
+                        eventRecorder.replaceActiveEventPoints(merged)
+                        merged
+                    } else ev
+                } else ev
+            }
+        } else emptyList()
+        val skippedEv = if (enrichedEvents.isNotEmpty()) researchStore.upsertEvents(enrichedEvents) else 0
         val skippedOut = if (step.updatedOutcomes.isNotEmpty()) researchStore.upsertOutcomes(step.updatedOutcomes) else 0
         if (step.newlyTriggeredCount > 0) {
             persistEngineState()
@@ -553,17 +582,187 @@ class LocalScannerRuntime(context: Context) {
             if (resolvedList.isNotEmpty()) {
                 researchStore.upsertOutcomes(resolvedList)
                 for (o in resolvedList) eventRecorder.markOutcomeResolved(o.outcomeId)
-                val refreshed = researchStore.loadOutcomes(limit = 500)
+
+                // Backfill PRE/POST trajectory points for each newly resolved overdue outcome's linked event
+                val allEvents = researchStore.loadEvents(limit = 500)
+                val eventById = allEvents.associateBy { it.eventId }
+                val updatedEvents = ArrayList<RecordedObservationEvent>()
+                var reconBudget = 12
+                for (o in resolvedList) {
+                    if (reconBudget <= 0) {
+                        val ev = eventById[o.eventId] ?: continue
+                        val (bf, _) = backfillEventFromSnapshotsAndHistory(ev, nowMs, maxReconstructions = 0)
+                        if (bf.points.size > ev.points.size) updatedEvents.add(bf)
+                        continue
+                    }
+                    val ev = eventById[o.eventId] ?: continue
+                    val (bf, used) = backfillEventFromSnapshotsAndHistory(ev, nowMs, maxReconstructions = minOf(4, reconBudget))
+                    reconBudget -= used
+                    if (bf.points.size > ev.points.size) updatedEvents.add(bf)
+                }
+                if (updatedEvents.isNotEmpty()) {
+                    researchStore.upsertEvents(updatedEvents)
+                }
+
+                val refreshedOutcomes = researchStore.loadOutcomes(limit = 500)
+                val refreshedEvents = if (updatedEvents.isNotEmpty()) researchStore.loadEvents(limit = 500) else allEvents
                 _state.update {
                     it.copy(
-                        outcomes = refreshed,
-                        runtimeNotice = "Resolved ${resolvedList.size} overdue outcome(s) via closed klines (intermediate MFE/MAE unobserved)."
+                        outcomes = refreshedOutcomes,
+                        events = refreshedEvents,
+                        runtimeNotice = buildString {
+                            append("Resolved ${resolvedList.size} overdue outcome(s) via closed klines (intermediate MFE/MAE unobserved)")
+                            if (updatedEvents.isNotEmpty()) append(" · backfilled ${updatedEvents.size} trajectory(ies)")
+                            append('.')
+                        }
                     )
                 }
             }
         } finally {
             overdueCatchUpMutex.unlock()
         }
+    }
+
+    /**
+     * Bounded startup backfill for recent `INTERRUPTED` events missing PRE (`t-N..t-1`) or POST
+     * (`t+1..t+N`) rows (e.g., events recorded before PRE/POST backfill existed).
+     * Never alters active `COLLECTING` sessions and caps REST reconstructions per launch.
+     */
+    private suspend fun backfillRecentIncompleteEvents(nowMs: Long = System.currentTimeMillis()) {
+        if (!overdueCatchUpMutex.tryLock()) return
+        try {
+            val candidates = researchStore.loadEvents(limit = 500)
+                .filter { ev ->
+                    ev.recordingStatus == RecordingStatus.INTERRUPTED &&
+                        ev.triggerTimestampMs > 0L &&
+                        (ev.points.count { it.role == TrajectoryRole.PRE } < ev.targetPrePoints ||
+                            ev.points.count { it.role == TrajectoryRole.POST } < ev.targetPostPoints)
+                }
+                .take(15)
+            if (candidates.isEmpty()) return
+
+            val updatedEvents = ArrayList<RecordedObservationEvent>()
+            var reconBudget = 8
+            for (ev in candidates) {
+                val (bf, used) = backfillEventFromSnapshotsAndHistory(
+                    ev = ev,
+                    nowMs = nowMs,
+                    maxReconstructions = minOf(2, reconBudget)
+                )
+                reconBudget = (reconBudget - used).coerceAtLeast(0)
+                if (bf.points.size > ev.points.size) {
+                    updatedEvents.add(bf)
+                }
+            }
+            if (updatedEvents.isNotEmpty()) {
+                researchStore.upsertEvents(updatedEvents)
+                val refreshed = researchStore.loadEvents(limit = 500)
+                _state.update {
+                    it.copy(
+                        events = refreshed,
+                        runtimeNotice = "Backfilled PRE/POST points on ${updatedEvents.size} interrupted trajectory(ies) (provenance preserved)."
+                    )
+                }
+            }
+        } finally {
+            overdueCatchUpMutex.unlock()
+        }
+    }
+
+    private suspend fun backfillEventFromSnapshotsAndHistory(
+        ev: RecordedObservationEvent,
+        nowMs: Long,
+        maxReconstructions: Int
+    ): Pair<RecordedObservationEvent, Int> {
+        var cur = ev
+        var reconUsed = 0
+
+        // 1. PRE backfill strictly from persisted closed snapshots (zero API weight)
+        if (cur.points.count { it.role == TrajectoryRole.PRE } < cur.targetPrePoints) {
+            val priorSnaps = runCatching {
+                researchStore.loadPriorSnapshotsBefore(
+                    symbol = cur.symbol,
+                    timeframe = cur.timeframe.apiValue,
+                    beforeBarCloseMs = cur.triggerTimestampMs,
+                    limit = cur.targetPrePoints
+                )
+            }.getOrDefault(emptyList())
+            cur = TrajectoryBackfillHelper.backfillPrePoints(cur, priorSnaps)
+        }
+
+        // 2. POST backfill first from persisted closed snapshots (zero API weight)
+        val neededAfterDb = if (cur.points.count { it.role == TrajectoryRole.POST } < cur.targetPostPoints) {
+            val postSnaps = runCatching {
+                researchStore.loadSnapshotsAfter(
+                    symbol = cur.symbol,
+                    timeframe = cur.timeframe.apiValue,
+                    afterBarCloseMs = cur.triggerTimestampMs,
+                    limit = cur.targetPostPoints
+                )
+            }.getOrDefault(emptyList())
+            cur = TrajectoryBackfillHelper.backfillPostPoints(cur, postSnaps, nowMs)
+            (cur.targetPostPoints - cur.points.count { it.role == TrajectoryRole.POST }).coerceAtLeast(0)
+        } else 0
+
+        // 3. Fill remaining missing POST slots via bounded HistoricalTelemetryReconstructor
+        //    (strictly closed bars after t0, tagged DMIATRL2_HISTORICAL_RECONSTRUCTED).
+        if (neededAfterDb > 0 && maxReconstructions > 0) {
+            val closedCutoffMs = nowMs - CandleWindowMerger.CLOSE_SAFETY_BUFFER_MS
+            val existingPostTs = cur.points.filter { it.role == TrajectoryRole.POST }.mapTo(HashSet()) { it.timestampMs }
+            val cachedPost = runCatching {
+                chartStore.loadLatestCandles(cur.symbol, cur.timeframe, limit = 120)
+            }.getOrDefault(emptyList())
+            val candidateCandlesFromCache = cachedPost.filter {
+                (it.isClosed || it.closeTimeMs <= closedCutoffMs) &&
+                    it.closeTimeMs > cur.triggerTimestampMs &&
+                    it.closeTimeMs !in existingPostTs
+            }.sortedBy { it.closeTimeMs }
+
+            val postCandles = if (candidateCandlesFromCache.size >= neededAfterDb) {
+                candidateCandlesFromCache
+            } else {
+                val fetched = runCatching {
+                    binanceApi.rateLimiter.awaitPermitCancellable()
+                    binanceApi.fetchKlines(
+                        symbol = cur.symbol,
+                        timeframe = cur.timeframe,
+                        limit = (cur.targetPostPoints + 3).coerceIn(5, 30),
+                        startTimeMs = (cur.triggerTimestampMs + 1L)
+                    )
+                }.getOrDefault(emptyList())
+                (candidateCandlesFromCache + fetched)
+                    .filter {
+                        (it.isClosed || it.closeTimeMs <= closedCutoffMs) &&
+                            it.closeTimeMs > cur.triggerTimestampMs &&
+                            it.closeTimeMs !in existingPostTs
+                    }
+                    .distinctBy { it.closeTimeMs }
+                    .sortedBy { it.closeTimeMs }
+            }
+
+            val toReconstruct = postCandles.take(minOf(neededAfterDb, maxReconstructions))
+            val reconstructedSnaps = ArrayList<TelemetrySnapshot>(toReconstruct.size)
+            for (candle in toReconstruct) {
+                val res = runCatching {
+                    binanceApi.rateLimiter.awaitPermitCancellable()
+                    historicalReconstructor.reconstruct(
+                        symbol = cur.symbol,
+                        timeframe = cur.timeframe,
+                        targetBarOpenTimeMs = candle.openTimeMs,
+                        targetBarCloseTimeMs = candle.closeTimeMs,
+                        nowMs = nowMs
+                    )
+                }.getOrNull()
+                reconUsed++
+                if (res != null) {
+                    reconstructedSnaps.add(res.snapshot)
+                }
+            }
+            if (reconstructedSnaps.isNotEmpty()) {
+                cur = TrajectoryBackfillHelper.backfillPostPoints(cur, reconstructedSnaps, nowMs)
+            }
+        }
+        return cur to reconUsed
     }
 
     private suspend fun persistEngineState() {

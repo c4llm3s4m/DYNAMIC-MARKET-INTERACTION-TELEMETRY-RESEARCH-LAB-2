@@ -517,7 +517,7 @@ object ScannerParityExporter {
         val steps = buildOrderedSteps(event, effOutcome)
         val preSummary = computePreSummary(steps)
         val (minPrice, maxPrice) = observedPriceBounds(steps, effOutcome)
-        val historySource = if (event != null && event.points.isNotEmpty()) "RECORDED_EVENT" else "TRIGGER_ONLY_FALLBACK"
+        val historySource = historySourceFor(event)
         val tag = extractTag(ruleRec, effOutcome.ruleName)
         val horizonMins = resolveHorizonMinutes(effOutcome, event, ruleRec)
         val isResolved = effOutcome.status == OutcomeStatus.RESOLVED
@@ -622,7 +622,7 @@ object ScannerParityExporter {
                 val steps = buildOrderedSteps(ev, o)
                 val preSummary = computePreSummary(steps)
                 val (minPrice, maxPrice) = observedPriceBounds(steps, o)
-                val historySource = if (ev != null && ev.points.isNotEmpty()) "RECORDED_EVENT" else "TRIGGER_ONLY_FALLBACK"
+                val historySource = historySourceFor(ev)
                 val tag = extractTag(ruleRec, o.ruleName)
                 val horizonMins = resolveHorizonMinutes(o, ev, ruleRec)
                 val isResolved = o.status == OutcomeStatus.RESOLVED
@@ -974,6 +974,12 @@ object ScannerParityExporter {
             currentPrice = if (entry.isFinite() && entry > 0.0) entry else Double.NaN,
             missingFields = ev.missingFields
         )
+    }
+
+    private fun historySourceFor(event: RecordedObservationEvent?): String = when {
+        event == null || event.points.isEmpty() -> "TRIGGER_ONLY_FALLBACK"
+        event.points.any { it.provenance == ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED } -> "RECORDED_EVENT_BACKFILLED"
+        else -> "RECORDED_EVENT"
     }
 
     private fun extractTag(rule: ResearchRuleRecord?, fallbackName: String?): String =

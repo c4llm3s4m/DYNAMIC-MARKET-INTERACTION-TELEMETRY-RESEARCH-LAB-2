@@ -576,6 +576,95 @@ class SqliteResearchStore(private val appContext: Context) : SQLiteOpenHelper(
     }
 
     /**
+     * Loads up to [limit] deduplicated closed snapshots strictly BEFORE [beforeBarCloseMs]
+     * for `(symbol, timeframe)`, ordered chronologically oldest → newest.
+     * Prefers `DMIATRL2_LOCAL_ENGINE` when multiple provenances share a bar close.
+     */
+    suspend fun loadPriorSnapshotsBefore(
+        symbol: String,
+        timeframe: String,
+        beforeBarCloseMs: Long,
+        limit: Int
+    ): List<TelemetrySnapshot> = withContext(Dispatchers.IO) {
+        if (beforeBarCloseMs <= 0L || limit <= 0) return@withContext emptyList()
+        val safeLimit = limit.coerceIn(1, 50)
+        val byClose = LinkedHashMap<Long, TelemetrySnapshot>()
+        readableDatabase.rawQuery(
+            """
+            SELECT bar_close_ms, snapshot_json FROM imported_snapshots
+            WHERE UPPER(symbol) = UPPER(?) AND LOWER(timeframe) = LOWER(?)
+              AND bar_close_ms > 0 AND bar_close_ms < ?
+            ORDER BY bar_close_ms DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(symbol.trim(), timeframe.trim(), beforeBarCloseMs.toString(), (safeLimit * 3).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val closeMs = c.getLong(0)
+                val snap = runCatching {
+                    json.decodeFromString(TelemetrySnapshot.serializer(), c.getString(1))
+                }.getOrNull() ?: continue
+                val existing = byClose[closeMs]
+                if (existing == null || provenanceRank(snap.provenance) < provenanceRank(existing.provenance)) {
+                    byClose[closeMs] = snap
+                }
+            }
+        }
+        byClose.values
+            .sortedByDescending { it.barCloseTimeMs }
+            .take(safeLimit)
+            .sortedBy { it.barCloseTimeMs }
+    }
+
+    /**
+     * Loads up to [limit] deduplicated closed snapshots strictly AFTER [afterBarCloseMs]
+     * for `(symbol, timeframe)`, ordered chronologically oldest → newest.
+     * Prefers `DMIATRL2_LOCAL_ENGINE` when multiple provenances share a bar close.
+     */
+    suspend fun loadSnapshotsAfter(
+        symbol: String,
+        timeframe: String,
+        afterBarCloseMs: Long,
+        limit: Int
+    ): List<TelemetrySnapshot> = withContext(Dispatchers.IO) {
+        if (afterBarCloseMs <= 0L || limit <= 0) return@withContext emptyList()
+        val safeLimit = limit.coerceIn(1, 50)
+        val byClose = LinkedHashMap<Long, TelemetrySnapshot>()
+        readableDatabase.rawQuery(
+            """
+            SELECT bar_close_ms, snapshot_json FROM imported_snapshots
+            WHERE UPPER(symbol) = UPPER(?) AND LOWER(timeframe) = LOWER(?)
+              AND bar_close_ms > ?
+            ORDER BY bar_close_ms ASC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(symbol.trim(), timeframe.trim(), afterBarCloseMs.toString(), (safeLimit * 3).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val closeMs = c.getLong(0)
+                val snap = runCatching {
+                    json.decodeFromString(TelemetrySnapshot.serializer(), c.getString(1))
+                }.getOrNull() ?: continue
+                val existing = byClose[closeMs]
+                if (existing == null || provenanceRank(snap.provenance) < provenanceRank(existing.provenance)) {
+                    byClose[closeMs] = snap
+                }
+            }
+        }
+        byClose.values
+            .sortedBy { it.barCloseTimeMs }
+            .take(safeLimit)
+    }
+
+    private fun provenanceRank(prov: ObservationProvenance): Int = when (prov) {
+        ObservationProvenance.DMIATRL2_LOCAL_ENGINE -> 0
+        ObservationProvenance.SCANNER_IMPORTED_ARCHIVE -> 1
+        ObservationProvenance.SCANNER_IPC_LIVE -> 2
+        ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED -> 3
+        ObservationProvenance.DMIATRL2_CHART_ONLY -> 4
+    }
+
+    /**
      * Looks up an exact persisted snapshot for `(symbol, timeframe, barCloseMs)` within
      * [toleranceMs], preferring `DMIATRL2_LOCAL_ENGINE` over reconstructed or archive rows.
      */

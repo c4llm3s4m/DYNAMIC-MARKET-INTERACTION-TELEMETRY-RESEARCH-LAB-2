@@ -146,7 +146,7 @@ fun TrajectoryTableDialog(
                     ) {
                         HeaderCell("Step", 44)
                         HeaderCell("Phs", 60)
-                        HeaderCell("Δs", 46)
+                        HeaderCell("Δs", 68)
                         HeaderCell("Price", 84)
                         HeaderCell("STR", 38)
                         HeaderCell("TAC", 38)
@@ -192,7 +192,7 @@ fun TrajectoryTableDialog(
                             ) {
                                 DataCell(stepLbl, 44, roleColor, bold = true)
                                 DataCell(pt.role.label, 60, roleColor)
-                                DataCell("${if (deltaSec > 0) "+" else ""}${deltaSec}s", 46, TextSec)
+                                DataCell("${if (deltaSec > 0) "+" else ""}${deltaSec}s", 68, TextSec)
                                 DataCell(formatAdaptivePrice(pt.price), 84, TextPri)
                                 DataCell(fmtInt(pt.numericValues["STRUCT"]), 38, TextPri)
                                 DataCell(fmtInt(pt.numericValues["TACT"]), 38, TextPri)
@@ -226,9 +226,16 @@ fun TrajectoryTableDialog(
                         else -> "t${selPt.stepOffset}"
                     }
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        val provTag = if (selPt.provenance == com.siam.dmiatrl2.core.telemetry.ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED) {
+                            "${selPt.provenance.label} (Backfilled)"
+                        } else {
+                            selPt.provenance.label
+                        }
                         Text(
-                            "Selected Row: $stepLbl (${selPt.role.label}) · ${selPt.numericValues.size} nums · ${selPt.enumValues.size} enums · ${selPt.booleanValues.size} bools",
-                            color = AccentCyan, fontSize = 11.sp, fontWeight = FontWeight.SemiBold
+                            "Selected Row: $stepLbl (${selPt.role.label}) · $provTag · ${selPt.numericValues.size} nums · ${selPt.enumValues.size} enums · ${selPt.booleanValues.size} bools",
+                            color = if (selPt.provenance == com.siam.dmiatrl2.core.telemetry.ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED) WarnAmber else AccentCyan,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                         val trueBools = selPt.booleanValues.filterValues { it }.keys.sorted()
                         if (trueBools.isNotEmpty()) {

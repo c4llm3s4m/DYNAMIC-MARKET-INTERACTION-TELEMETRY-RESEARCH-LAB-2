@@ -452,11 +452,16 @@ class LocalRuleEventRecorder(
                 val horizonMins = tagAction?.trackOutcomeMinutes?.takeIf { it > 0 } ?: 60
 
                 val preSlice = priorBuffer.toList().takeLast(targetPre)
-                val prePoints = preSlice.mapIndexed { idx, oldPt ->
+                val livePrePoints = preSlice.mapIndexed { idx, oldPt ->
                     oldPt.copy(
                         stepOffset = -(preSlice.size - idx),
                         role = TrajectoryRole.PRE
                     )
+                }
+                val fallbackPreSnapshots = if (livePrePoints.size < targetPre) {
+                    historyWindow.filter { it.barCloseTimeMs in 1 until obsTs }
+                } else {
+                    emptyList()
                 }
                 val triggerPt = snapshotToPoint(
                     s = snapshot,
@@ -466,11 +471,10 @@ class LocalRuleEventRecorder(
                     price = price
                 )
                 val initialStatus = if (targetPost == 0) RecordingStatus.COMPLETE else RecordingStatus.COLLECTING
-                val allPoints = prePoints + triggerPt
                 val matchPct = if (eval.evaluatedConditions > 0) {
                     (eval.matchedConditions * 100.0) / eval.evaluatedConditions
                 } else null
-                val event = RecordedObservationEvent(
+                val rawEvent = RecordedObservationEvent(
                     eventId = eventId,
                     ruleId = record.id,
                     ruleRevision = record.revision,
@@ -487,7 +491,7 @@ class LocalRuleEventRecorder(
                     targetPostPoints = targetPost,
                     samplingIntervalMs = effectiveCfg.samplingIntervalMs,
                     outcomeHorizonMinutes = horizonMins,
-                    points = allPoints,
+                    points = livePrePoints + triggerPt,
                     missingFields = snapshot.missingFields,
                     matchMode = "EXACT",
                     matchPct = matchPct,
@@ -495,6 +499,11 @@ class LocalRuleEventRecorder(
                     failedConditions = eval.failedConditions,
                     missingConditionFields = eval.missingFields
                 )
+                val event = if (fallbackPreSnapshots.isNotEmpty()) {
+                    TrajectoryBackfillHelper.backfillPrePoints(rawEvent, fallbackPreSnapshots)
+                } else {
+                    rawEvent
+                }
                 knownEventIds.add(eventId)
                 updatedEvents.add(event)
                 if (initialStatus == RecordingStatus.COLLECTING) {
@@ -597,7 +606,7 @@ class LocalRuleEventRecorder(
         barOpenTimeMs = s.barOpenTimeMs,
         isClosed = s.barCloseTimeMs > 0L,
         price = price,
-        provenance = ObservationProvenance.DMIATRL2_LOCAL_ENGINE,
+        provenance = s.provenance,
         availability = s.availability,
         numericValues = s.numericValues,
         enumValues = s.enumValues,
@@ -605,8 +614,144 @@ class LocalRuleEventRecorder(
         missingFields = s.missingFields
     )
 
+    /** Keeps an active in-memory trajectory's PRE points in sync after SQLite PRE backfill. */
+    @Synchronized
+    fun replaceActiveEventPoints(updated: RecordedObservationEvent) {
+        activeTrajectories[updated.eventId]?.let { session ->
+            session.event = session.event.copy(
+                points = updated.points,
+                missingFields = updated.missingFields
+            )
+        }
+    }
+
     companion object {
         const val MAX_RULE_WATERMARKS = 25_000
+    }
+}
+
+/**
+ * Pure-Kotlin PRE (`t-N..t-1`) and POST (`t+1..t+N`) trajectory backfill helper.
+ *
+ * Guarantees:
+ * - Strictly preserves existing live-captured points verbatim.
+ * - Strictly enforces `barCloseTimeMs < t0` for PRE and `barCloseTimeMs > t0` for POST
+ *   (zero future leakage into PRE, zero duplicate bars).
+ * - Preserves each candidate snapshot's exact [ObservationProvenance] (e.g.,
+ *   `DMIATRL2_HISTORICAL_RECONSTRUCTED` vs `DMIATRL2_LOCAL_ENGINE` vs `SCANNER_IMPORTED_ARCHIVE`).
+ */
+object TrajectoryBackfillHelper {
+
+    fun backfillPrePoints(
+        event: RecordedObservationEvent,
+        priorSnapshots: List<TelemetrySnapshot>
+    ): RecordedObservationEvent {
+        val targetPre = event.targetPrePoints.coerceAtLeast(0)
+        if (targetPre == 0 || priorSnapshots.isEmpty()) return event
+        val t0 = event.triggerTimestampMs
+        if (t0 <= 0L) return event
+
+        val existingPre = event.points.filter { it.role == TrajectoryRole.PRE }.sortedBy { it.timestampMs }
+        if (existingPre.size >= targetPre) return event
+
+        val triggerAndPost = event.points.filter { it.role != TrajectoryRole.PRE }
+        val existingTs = existingPre.mapTo(HashSet()) { it.timestampMs }
+
+        val needed = targetPre - existingPre.size
+        val candidates = priorSnapshots
+            .asSequence()
+            .filter { snap ->
+                snap.symbol.equals(event.symbol, ignoreCase = true) &&
+                    snap.timeframe.equals(event.timeframe.apiValue, ignoreCase = true) &&
+                    snap.barCloseTimeMs in 1 until t0 &&
+                    snap.barCloseTimeMs !in existingTs
+            }
+            .sortedByDescending { it.barCloseTimeMs }
+            .distinctBy { it.barCloseTimeMs }
+            .take(needed)
+            .map { snap -> snapshotToBackfillPoint(snap, role = TrajectoryRole.PRE) }
+            .toList()
+
+        if (candidates.isEmpty()) return event
+
+        val mergedPre = (existingPre + candidates)
+            .sortedBy { it.timestampMs }
+            .takeLast(targetPre)
+            .mapIndexed { idx, pt -> pt.copy(stepOffset = -(minOf(existingPre.size + candidates.size, targetPre) - idx), role = TrajectoryRole.PRE) }
+
+        val allPoints = (mergedPre + triggerAndPost).sortedBy { it.stepOffset }
+        val mergedMissing = (event.missingFields + candidates.flatMap { it.missingFields }).distinct()
+        return event.copy(points = allPoints, missingFields = mergedMissing)
+    }
+
+    fun backfillPostPoints(
+        event: RecordedObservationEvent,
+        postSnapshots: List<TelemetrySnapshot>,
+        nowMs: Long = System.currentTimeMillis()
+    ): RecordedObservationEvent {
+        val targetPost = event.targetPostPoints.coerceAtLeast(0)
+        if (targetPost == 0 || postSnapshots.isEmpty()) return event
+        val t0 = event.triggerTimestampMs
+        if (t0 <= 0L) return event
+
+        val preAndTrigger = event.points.filter { it.role != TrajectoryRole.POST }
+        val existingPost = event.points.filter { it.role == TrajectoryRole.POST }.sortedBy { it.timestampMs }
+        if (existingPost.size >= targetPost) return event
+
+        val closedCutoffMs = nowMs - CandleWindowMerger.CLOSE_SAFETY_BUFFER_MS
+        val existingTs = existingPost.mapTo(HashSet()) { it.timestampMs }
+        val needed = targetPost - existingPost.size
+
+        val candidates = postSnapshots
+            .asSequence()
+            .filter { snap ->
+                snap.symbol.equals(event.symbol, ignoreCase = true) &&
+                    snap.timeframe.equals(event.timeframe.apiValue, ignoreCase = true) &&
+                    snap.barCloseTimeMs > t0 &&
+                    snap.barCloseTimeMs <= closedCutoffMs &&
+                    snap.barCloseTimeMs !in existingTs
+            }
+            .sortedBy { it.barCloseTimeMs }
+            .distinctBy { it.barCloseTimeMs }
+            .take(needed)
+            .map { snap -> snapshotToBackfillPoint(snap, role = TrajectoryRole.POST) }
+            .toList()
+
+        if (candidates.isEmpty()) return event
+
+        val mergedPost = (existingPost + candidates)
+            .sortedBy { it.timestampMs }
+            .take(targetPost)
+            .mapIndexed { idx, pt -> pt.copy(stepOffset = idx + 1, role = TrajectoryRole.POST) }
+
+        val allPoints = (preAndTrigger + mergedPost).sortedBy { it.stepOffset }
+        val mergedMissing = (event.missingFields + candidates.flatMap { it.missingFields }).distinct()
+        return event.copy(points = allPoints, missingFields = mergedMissing)
+    }
+
+    /** Returns `true` when any trajectory point came from historical reconstruction or a different provenance than live capture. */
+    fun hasBackfilledPoints(event: RecordedObservationEvent): Boolean =
+        event.points.any { it.provenance == ObservationProvenance.DMIATRL2_HISTORICAL_RECONSTRUCTED }
+
+    private fun snapshotToBackfillPoint(
+        s: TelemetrySnapshot,
+        role: TrajectoryRole
+    ): TrajectoryPoint {
+        val price = s.numericValues["LIVE_PRICE"]?.takeIf { it.isFinite() && it > 0.0 }
+        return TrajectoryPoint(
+            stepOffset = if (role == TrajectoryRole.PRE) -1 else 1,
+            role = role,
+            timestampMs = s.barCloseTimeMs,
+            barOpenTimeMs = s.barOpenTimeMs,
+            isClosed = true,
+            price = price,
+            provenance = s.provenance,
+            availability = s.availability,
+            numericValues = s.numericValues,
+            enumValues = s.enumValues,
+            booleanValues = s.booleanValues,
+            missingFields = s.missingFields
+        )
     }
 }
 
