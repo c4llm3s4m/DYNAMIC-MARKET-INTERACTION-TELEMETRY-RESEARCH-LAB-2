@@ -74,7 +74,7 @@ Tap **`Studio`** in the chart header to open **Rule Studio & Harvester** (no Pap
 
 ---
 
-## 4. Known Current Limitations
-- **Foreground-scoped polling only:** `LocalMarketScheduler` pauses when the app exits or `Pause` is tapped (no hidden background daemon/foreground service).
-- **In-memory `PRE` ring buffers:** Rolling `PRE` buffers rebuild on process start; in-flight `COLLECTING` windows are honestly transitioned to `INTERRUPTED` on restart.
+## 4. Known Current Limitations & Background Mode
+- **Opt-in `dataSync` Foreground Service:** Tapping **`Start`** launches `ScannerForegroundService` with an ongoing low-priority notification (`Pause` button included) backed by an app-scoped `LocalScannerRuntime`, so active scans and `POST` trajectory collection continue in the background. On Android 15+, the system enforces a 6-hour daily `dataSync` limit (`onTimeout` pauses cleanly and posts a resume alert). On Xiaomi/HyperOS, set Battery Saver to **No restrictions** and enable **Autostart** for uninterrupted sessions.
+- **In-memory `PRE` ring buffers:** Rolling `PRE` buffers rebuild on process start; in-flight `COLLECTING` windows are honestly transitioned to `INTERRUPTED` on restart, while overdue `PENDING` outcomes catch up via closed klines with honest unobserved intermediate MFE/MAE notes.
 - **Historical snapshots table preserved read-only:** The `imported_snapshots` SQLite table remains intact for Replay Evaluation and `findSnapshotForBar(...)`; ML Harvest CSV archive writing/importing/exporting has been removed.

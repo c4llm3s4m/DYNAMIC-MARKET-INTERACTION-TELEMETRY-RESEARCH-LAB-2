@@ -59,11 +59,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import android.Manifest
+import android.os.Build
+import androidx.compose.ui.platform.LocalContext
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
 import com.siam.dmiatrl2.core.harvester.AllowedExportType
 import com.siam.dmiatrl2.core.harvester.OutcomeStatus
 import com.siam.dmiatrl2.core.harvester.ResearchFilterState
 import com.siam.dmiatrl2.core.harvester.ResearchListFilters
+import com.siam.dmiatrl2.core.harvester.ScannerForegroundService
 import com.siam.dmiatrl2.core.rules.AlertAction
 import com.siam.dmiatrl2.core.rules.EvaluationSource
 import com.siam.dmiatrl2.core.rules.LeanRulePreset
@@ -235,11 +239,18 @@ fun RuleStudioSheet(
 
 @Composable
 private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewModel) {
+    val context = LocalContext.current
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        // Start scanning immediately regardless of notification permission decision.
+        viewModel.startScheduler()
+    }
     var watchlistInput by remember(state.scheduler.watchlist) {
         mutableStateOf(state.scheduler.watchlist.joinToString(", "))
     }
     Column(modifier = Modifier.fillMaxSize().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // Local multi-timeframe scheduler control bar (foreground-scoped, manual Start/Pause/Scan Once)
+        // Local multi-timeframe scheduler control bar (opt-in dataSync Foreground Service on Start)
         Surface(
             shape = RoundedCornerShape(8.dp),
             color = PanelDark,
@@ -256,9 +267,26 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                         "Local Scanner",
                         color = if (state.scheduler.isRunning) BullGreen else AccentCyan,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f)
+                        fontWeight = FontWeight.Bold
                     )
+                    if (state.bgScan.isServiceRunning) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = BullGreen.copy(alpha = 0.2f),
+                            border = BorderStroke(1.dp, BullGreen)
+                        ) {
+                            Text("BG ON", color = BullGreen, fontSize = 8.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
+                        }
+                    } else if (state.bgScan.pausedBySystemTimeout) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = WarnAmber.copy(alpha = 0.2f),
+                            border = BorderStroke(1.dp, WarnAmber)
+                        ) {
+                            Text("BG 6h PAUSE", color = WarnAmber, fontSize = 8.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
                     Text(
                         state.scheduler.statusNote,
                         color = TextSec,
@@ -287,7 +315,13 @@ private fun RulesTabContent(state: RuleStudioUiState, viewModel: RuleStudioViewM
                                 if (state.scheduler.scopeMode == ScanScopeMode.CUSTOM_WATCHLIST) {
                                     viewModel.setWatchlistFromCsv(watchlistInput)
                                 }
-                                viewModel.startScheduler()
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    !ScannerForegroundService.hasNotificationPermission(context)
+                                ) {
+                                    notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                } else {
+                                    viewModel.startScheduler()
+                                }
                             }
                         }
                     ) {
