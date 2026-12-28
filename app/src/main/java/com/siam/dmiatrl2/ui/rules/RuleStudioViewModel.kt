@@ -14,9 +14,13 @@ import com.siam.dmiatrl2.core.harvester.AllowedExportType
 import com.siam.dmiatrl2.core.harvester.BoundedRecordingConfig
 import com.siam.dmiatrl2.core.harvester.LocalMarketScheduler
 import com.siam.dmiatrl2.core.harvester.LocalRuleEventRecorder
+import com.siam.dmiatrl2.core.harvester.OutcomeStatus
+import com.siam.dmiatrl2.core.harvester.OverdueOutcomeResolver
+import com.siam.dmiatrl2.core.harvester.PersistedScannerPreferences
 import com.siam.dmiatrl2.core.harvester.RecordedObservationEvent
 import com.siam.dmiatrl2.core.harvester.ResearchFilterState
 import com.siam.dmiatrl2.core.harvester.ScannerParityExporter
+import com.siam.dmiatrl2.core.harvester.ScannerPreferencesStore
 import com.siam.dmiatrl2.core.harvester.SchedulerState
 import com.siam.dmiatrl2.core.harvester.SqliteResearchStore
 import com.siam.dmiatrl2.core.harvester.TrackedOutcome
@@ -58,6 +62,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -127,11 +132,14 @@ data class RuleStudioUiState(
 class RuleStudioViewModel(application: Application) : AndroidViewModel(application) {
     private val researchStore = SqliteResearchStore(application)
     private val chartStore = SqliteChartStore(application)
-    private val recordingConfig = BoundedRecordingConfig()
+    private val scannerPrefs = ScannerPreferencesStore.fromContext(application)
+    private val initialPrefs = scannerPrefs.load()
+    private val recordingConfig = initialPrefs.recordingConfig
     private val binanceApi = BinanceFuturesClient()
     private val historyBuffer = TelemetryHistoryBuffer()
     private val hysteresisTracker = StageHysteresisTracker()
     private val eventRecorder = LocalRuleEventRecorder(recordingConfig)
+    private val overdueCatchUpMutex = Mutex()
 
     /** Optional hook so ChartViewModel stays synced when Rule Studio refreshes the universe. */
     var onUniverseRefreshed: ((MarketUniverseSnapshot) -> Unit)? = null
@@ -157,6 +165,8 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
     @Volatile private var cycleConflicts = 0
 
     init {
+        scheduler.applyPreferences(initialPrefs)
+        _uiState.update { it.copy(recordingConfig = initialPrefs.recordingConfig, scheduler = scheduler.state.value) }
         viewModelScope.launch {
             scheduler.state.collect { schState ->
                 if (schState.isScanningNow && !wasScanning) {
@@ -194,11 +204,14 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     ruleBarCloseByKey = persisted.lastRuleBarClose
                 )
                 persisted.recordingConfigJson?.let { rawCfg ->
-                    runCatching {
-                        kotlinx.serialization.json.Json.decodeFromString(BoundedRecordingConfig.serializer(), rawCfg)
-                    }.getOrNull()?.let { cfg ->
-                        restoredConfig = cfg
-                        eventRecorder.updateConfig(cfg)
+                    if (!scannerPrefs.hasSavedConfig()) {
+                        runCatching {
+                            kotlinx.serialization.json.Json.decodeFromString(BoundedRecordingConfig.serializer(), rawCfg)
+                        }.getOrNull()?.let { cfg ->
+                            restoredConfig = cfg
+                            eventRecorder.updateConfig(cfg)
+                            scannerPrefs.save(initialPrefs.copy(recordingConfig = cfg))
+                        }
                     }
                 }
             } ?: run {
@@ -208,7 +221,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
             if (changedOutcomes.isNotEmpty()) {
                 researchStore.upsertOutcomes(changedOutcomes)
             }
-            val refreshedOutcomes = if (changedOutcomes.isNotEmpty()) researchStore.loadOutcomes() else outcomes
+            val refreshedOutcomes = if (changedOutcomes.isNotEmpty()) researchStore.loadOutcomes(limit = 500) else outcomes
             val cachedUniverse = chartStore.loadMarketUniverse("USDT")
             if (cachedUniverse != null && cachedUniverse.symbols.isNotEmpty()) {
                 scheduler.updateUniverse(
@@ -232,18 +245,45 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 )
             }
+            if (refreshedOutcomes.any { it.status == OutcomeStatus.PENDING && it.expiresAtMs <= nowMs }) {
+                viewModelScope.launch { catchUpOverdueOutcomes(nowMs) }
+            }
         }
+    }
+
+    private fun saveScannerPrefs() {
+        val sch = scheduler.state.value
+        val cfg = _uiState.value.recordingConfig
+        scannerPrefs.save(
+            PersistedScannerPreferences(
+                scopeMode = sch.scopeMode.name,
+                topN = sch.topNCount,
+                customWatchlist = sch.watchlist,
+                selectedTimeframes = sch.timeframes.map { it.apiValue },
+                recordingConfig = cfg
+            )
+        )
     }
 
     fun startScheduler() = scheduler.start()
     fun pauseScheduler() = scheduler.pause()
     fun cancelScan() = scheduler.cancelScan()
     fun scanOnce() = scheduler.scanOnce()
-    fun toggleSchedulerTimeframe(tf: ChartTimeframe) = scheduler.toggleTimeframe(tf)
-    fun setScanScopeMode(mode: ScanScopeMode) = scheduler.setScopeMode(mode)
-    fun setTopNCount(n: Int) = scheduler.setTopNCount(n)
+    fun toggleSchedulerTimeframe(tf: ChartTimeframe) {
+        scheduler.toggleTimeframe(tf)
+        saveScannerPrefs()
+    }
+    fun setScanScopeMode(mode: ScanScopeMode) {
+        scheduler.setScopeMode(mode)
+        saveScannerPrefs()
+    }
+    fun setTopNCount(n: Int) {
+        scheduler.setTopNCount(n)
+        saveScannerPrefs()
+    }
     fun setWatchlistFromCsv(raw: String) {
         scheduler.setWatchlist(raw.split(',', ' ', '\n', '\t'))
+        saveScannerPrefs()
     }
 
     fun syncUniverseFromChart(snapshot: MarketUniverseSnapshot) {
@@ -367,6 +407,72 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 totalSnapshotCount = totalSnaps,
                 lastRecorderSummary = summary
             )
+        }
+        val nowMs = System.currentTimeMillis()
+        if (outcomes.any { it.status == OutcomeStatus.PENDING && it.expiresAtMs <= nowMs }) {
+            catchUpOverdueOutcomes(nowMs)
+        }
+    }
+
+    /**
+     * Resolves any overdue `PENDING` outcomes (`expiresAtMs <= nowMs`) using cached closed klines
+     * or a targeted Binance `/fapi/v1/klines` fetch at the horizon, preserving honest unobserved-gap metadata.
+     */
+    private suspend fun catchUpOverdueOutcomes(nowMs: Long = System.currentTimeMillis()) {
+        if (!overdueCatchUpMutex.tryLock()) return
+        try {
+            val allOutcomes = researchStore.loadOutcomes(limit = 500)
+            val overdue = allOutcomes.filter {
+                it.status == OutcomeStatus.PENDING &&
+                    it.triggeredAtMs > 0L &&
+                    it.expiresAtMs > it.triggeredAtMs &&
+                    it.expiresAtMs <= nowMs
+            }
+            if (overdue.isEmpty()) return
+
+            val resolvedList = ArrayList<TrackedOutcome>()
+            val byMarket = overdue.groupBy { it.symbol.trim().uppercase() to it.timeframe }
+            for ((market, group) in byMarket) {
+                val (symbol, tf) = market
+                val cached = runCatching {
+                    chartStore.loadLatestCandles(symbol, tf, limit = 120)
+                }.getOrDefault(emptyList())
+
+                val stillUnresolved = ArrayList<TrackedOutcome>()
+                for (o in group) {
+                    val hit = OverdueOutcomeResolver.resolveIfOverdue(o, cached, nowMs)
+                    if (hit != null) resolvedList.add(hit) else stillUnresolved.add(o)
+                }
+
+                for (o in stillUnresolved) {
+                    val startMs = (o.expiresAtMs - tf.durationMs).coerceAtLeast(1L)
+                    val fetched = runCatching {
+                        binanceApi.rateLimiter.awaitPermitCancellable()
+                        binanceApi.fetchKlines(
+                            symbol = symbol,
+                            timeframe = tf,
+                            limit = 5,
+                            startTimeMs = startMs
+                        )
+                    }.getOrDefault(emptyList())
+                    val hit = OverdueOutcomeResolver.resolveIfOverdue(o, fetched, nowMs)
+                    if (hit != null) resolvedList.add(hit)
+                }
+            }
+
+            if (resolvedList.isNotEmpty()) {
+                researchStore.upsertOutcomes(resolvedList)
+                for (o in resolvedList) eventRecorder.markOutcomeResolved(o.outcomeId)
+                val refreshed = researchStore.loadOutcomes(limit = 500)
+                _uiState.update {
+                    it.copy(
+                        outcomes = refreshed,
+                        notice = "Resolved ${resolvedList.size} overdue outcome(s) via closed klines (intermediate MFE/MAE unobserved)."
+                    )
+                }
+            }
+        } finally {
+            overdueCatchUpMutex.unlock()
         }
     }
 
@@ -916,6 +1022,7 @@ class RuleStudioViewModel(application: Application) : AndroidViewModel(applicati
                 notice = "Recording config saved: PRE=${next.preTriggerPoints}, POST=${next.postTriggerPoints}, interval=${next.samplingIntervalMs / 1_000L}s."
             )
         }
+        saveScannerPrefs()
         viewModelScope.launch { persistEngineState() }
     }
 

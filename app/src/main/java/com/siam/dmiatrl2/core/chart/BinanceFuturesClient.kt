@@ -403,7 +403,8 @@ class BinanceFuturesClient(
         symbol: String,
         timeframe: ChartTimeframe,
         limit: Int = DEFAULT_PAGE_LIMIT,
-        endTimeMs: Long? = null
+        endTimeMs: Long? = null,
+        startTimeMs: Long? = null
     ): List<OhlcvCandle> {
         val safeSym = symbol.trim().uppercase()
         val safeLimit = limit.coerceIn(1, MAX_KLINE_LIMIT)
@@ -412,6 +413,7 @@ class BinanceFuturesClient(
             append("/fapi/v1/klines?symbol=").append(safeSym)
             append("&interval=").append(timeframe.apiValue)
             append("&limit=").append(safeLimit)
+            if (startTimeMs != null && startTimeMs > 0L) append("&startTime=").append(startTimeMs)
             if (endTimeMs != null && endTimeMs > 0L) append("&endTime=").append(endTimeMs)
         }
         return BinanceParsers.parseRestKlines(executeGet(url))

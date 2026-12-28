@@ -97,6 +97,30 @@ class LocalMarketScheduler(
     private var loopJob: Job? = null
     private var singleScanJob: Job? = null
 
+    /** Applies persisted scanner preferences atomically without starting a scan. */
+    fun applyPreferences(prefs: PersistedScannerPreferences) {
+        val clean = prefs.validated()
+        val mode = clean.resolvedScopeMode()
+        val tfs = clean.resolvedTimeframes()
+        _state.update { st ->
+            val next = st.copy(
+                scopeMode = mode,
+                topNCount = clean.topN,
+                watchlist = clean.customWatchlist,
+                timeframes = tfs
+            )
+            val count = next.effectiveSymbols().size
+            next.copy(
+                statusNote = if (st.isScanningNow) st.statusNote
+                else when (mode) {
+                    ScanScopeMode.CUSTOM_WATCHLIST -> "Scope: Custom ($count sym)"
+                    ScanScopeMode.TOP_BY_VOLUME -> "Scope: Top ${next.topNCount} by 24h vol ($count ready)"
+                    ScanScopeMode.FULL_UNIVERSE -> "Scope: Active Universe ($count sym)"
+                }
+            )
+        }
+    }
+
     /** Replaces the custom watchlist with NO 12-symbol cap. */
     fun setWatchlist(rawSymbols: List<String>) {
         val clean = rawSymbols

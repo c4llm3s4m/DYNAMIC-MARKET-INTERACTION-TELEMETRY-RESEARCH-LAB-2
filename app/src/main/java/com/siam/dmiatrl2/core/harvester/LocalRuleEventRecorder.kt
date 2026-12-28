@@ -1,6 +1,8 @@
 package com.siam.dmiatrl2.core.harvester
 
+import com.siam.dmiatrl2.core.chart.CandleWindowMerger
 import com.siam.dmiatrl2.core.chart.ChartTimeframe
+import com.siam.dmiatrl2.core.chart.OhlcvCandle
 import com.siam.dmiatrl2.core.rules.RecordEventAction
 import com.siam.dmiatrl2.core.rules.ResearchRuleEvaluator
 import com.siam.dmiatrl2.core.rules.ResearchRuleRecord
@@ -566,6 +568,12 @@ class LocalRuleEventRecorder(
         )
     }
 
+    /** Removes an outcome from active in-memory tracking after external catch-up resolution. */
+    @Synchronized
+    fun markOutcomeResolved(outcomeId: String) {
+        activeOutcomes.remove(outcomeId)
+    }
+
     /** Marks any in-flight `COLLECTING` trajectories as `INTERRUPTED` (leaves `PENDING` outcomes resumable). */
     @Synchronized
     fun markActiveSessionsInterrupted(): RecorderStepResult {
@@ -618,4 +626,63 @@ object StartupRecoveryHelper {
     @Suppress("UNUSED_PARAMETER")
     fun recoverInterruptedOutcomes(outcomes: List<TrackedOutcome>): List<TrackedOutcome> =
         emptyList()
+}
+
+/**
+ * Resolves overdue `PENDING` outcomes (`expiresAtMs <= nowMs`) using the earliest authentic
+ * **closed** candle at or after `expiresAtMs`, while preserving honest gap metadata and never
+ * fabricating intermediate MFE/MAE values.
+ */
+object OverdueOutcomeResolver {
+    const val MISSING_INTERMEDIATE_MFE_MAE = "INTERMEDIATE_MFE_MAE"
+
+    fun resolveIfOverdue(
+        outcome: TrackedOutcome,
+        candles: List<OhlcvCandle>,
+        nowMs: Long = System.currentTimeMillis()
+    ): TrackedOutcome? {
+        if (outcome.status != OutcomeStatus.PENDING) return null
+        if (outcome.triggeredAtMs <= 0L || outcome.expiresAtMs <= outcome.triggeredAtMs) return null
+        if (nowMs < outcome.expiresAtMs) return null
+        if (!outcome.entryPrice.isFinite() || outcome.entryPrice <= 0.0) return null
+
+        val closedCutoffMs = nowMs - CandleWindowMerger.CLOSE_SAFETY_BUFFER_MS
+        val exitCandle = candles
+            .asSequence()
+            .filter {
+                it.close.isFinite() && it.close > 0.0 &&
+                    (it.isClosed || it.closeTimeMs <= closedCutoffMs) &&
+                    it.closeTimeMs >= outcome.expiresAtMs
+            }
+            .minByOrNull { it.closeTimeMs }
+            ?: return null
+
+        val metrics = OutcomeCalculator.compute(
+            entryPrice = outcome.entryPrice,
+            currentOrExitPrice = exitCandle.close,
+            minObservedPrice = null,
+            maxObservedPrice = null,
+            direction = outcome.direction
+        ) ?: return null
+
+        val missing = (outcome.missingFields + MISSING_INTERMEDIATE_MFE_MAE).distinct()
+        return outcome.copy(
+            status = OutcomeStatus.RESOLVED,
+            resolvedAtMs = exitCandle.closeTimeMs,
+            currentPrice = exitCandle.close,
+            exitPrice = exitCandle.close,
+            rawReturnPct = metrics.rawReturnPct,
+            directionalReturnPct = metrics.directionalReturnPct,
+            mfePct = null,
+            maePct = null,
+            mfeAtMs = null,
+            maeAtMs = null,
+            minutesToMfe = null,
+            minutesToMae = null,
+            missingFields = missing,
+            gapDetected = true,
+            coverageNote = "Resolved via overdue catch-up (closed ${outcome.timeframe.apiValue} bar) — intermediate MFE/MAE unobserved.",
+            lastObservedAtMs = exitCandle.closeTimeMs
+        )
+    }
 }
